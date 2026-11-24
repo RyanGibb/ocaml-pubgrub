@@ -20,9 +20,9 @@ module Make (N : Types.NameType) (V : Types.VersionType) : sig
         (** by assignment: the decision that gave its name a version, or -1 *)
     mutable prev : int array;
         (** by assignment: the one before it to touch the same name, or -1 *)
-    mutable against : Ranges.t array;
-        (** by assignment: the range last set against [range], a name's incompatibilities
-            often sharing one and being looked at one after another *)
+    mutable against : int array;
+        (** by assignment: the term whose range was last set against [range], a name's
+            incompatibilities often sharing one and being looked at one after another *)
     mutable stood : int array;  (** how the two stood, or -1 *)
     mutable version : V.t array;  (** by assignment: what a decision chose *)
     mutable length : int;

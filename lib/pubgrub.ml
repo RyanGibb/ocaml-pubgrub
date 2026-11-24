@@ -116,7 +116,10 @@ module Make (N : NameType) (V : VersionType) = struct
        available versions remaining under the current constraints. They are
        brought up to date only when a decision is due: [refresh]. *)
     candidates : PQ.t;
-    mutable outdated : known list;
+    (* the numbers of the names whose priority is out of date, in the first
+       [outdated_count] cells *)
+    mutable outdated : int array;
+    mutable outdated_count : int;
     (* whether conflicts reorder decisions, which they do where no [next] hook
        orders them *)
     bump : bool;
@@ -199,28 +202,33 @@ module Make (N : NameType) (V : VersionType) = struct
       let k = state.known.(i) in
       if not k.stale then begin
         k.stale <- true;
-        state.outdated <- k :: state.outdated
+        let held = Array.length state.outdated in
+        if state.outdated_count = held then begin
+          state.outdated <- Ints.grown state.outdated (2 * held) 0
+        end;
+        state.outdated.(state.outdated_count) <- i;
+        state.outdated_count <- state.outdated_count + 1
       end
     end
 
   (* Bring the candidates up to date with the partial solution. *)
   let rec refresh ~vers state =
-    match state.outdated with
-    | [] -> ()
-    | k :: outdated ->
-        state.outdated <- outdated;
-        k.stale <- false;
-        let now =
-          if PS.is_pending state.partial_solution (number k.name) then
-            priority_of ~vers state k
-          else -1
-        in
-        if now <> k.queued then begin
-          if now >= 0 then PQ.set state.candidates (number k.name) k.name now
-          else PQ.remove state.candidates (number k.name);
-          k.queued <- now
-        end;
-        refresh ~vers state
+    if state.outdated_count > 0 then begin
+      state.outdated_count <- state.outdated_count - 1;
+      let k = state.known.(state.outdated.(state.outdated_count)) in
+      k.stale <- false;
+      let now =
+        if PS.is_pending state.partial_solution (number k.name) then
+          priority_of ~vers state k
+        else -1
+      in
+      if now <> k.queued then begin
+        if now >= 0 then PQ.set state.candidates (number k.name) k.name now
+        else PQ.remove state.candidates (number k.name);
+        k.queued <- now
+      end;
+      refresh ~vers state
+    end
 
   let export state = Store.export state.store
 
@@ -258,9 +266,7 @@ module Make (N : NameType) (V : VersionType) = struct
 
   let enter_level state level =
     if level >= Array.length state.stamps then begin
-      let stamps = Array.make (2 * level) 0 in
-      Array.blit state.stamps 0 stamps 0 (Array.length state.stamps);
-      state.stamps <- stamps
+      state.stamps <- Ints.grown state.stamps (2 * level) 0
     end;
     state.stamped <- state.stamped + 1;
     state.stamps.(level) <- state.stamped;
@@ -556,7 +562,8 @@ module Make (N : NameType) (V : VersionType) = struct
         stamped = 0;
         partial_solution = PS.create ();
         candidates = PQ.create ();
-        outdated = [];
+        outdated = Array.make 64 0;
+        outdated_count = 0;
         bump = Option.is_none next;
         numbers = NameMap.empty;
         known = [||];

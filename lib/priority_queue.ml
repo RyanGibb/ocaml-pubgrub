@@ -53,8 +53,8 @@ module Make (N : Types.NameType) = struct
     if a >= Array.length pq.cell then begin
       let room = max (a + 1) (max 16 (2 * Array.length pq.cell)) in
       pq.names <- grow pq.names room n;
-      pq.priority <- grow pq.priority room 0;
-      pq.cell <- grow pq.cell room (-1)
+      pq.priority <- Ints.grown pq.priority room 0;
+      pq.cell <- Ints.grown pq.cell room (-1)
     end;
     if pq.names.(a) != n then pq.names.(a) <- n;
     pq.priority.(a) <- p;
@@ -66,7 +66,7 @@ module Make (N : Types.NameType) = struct
     end
     else begin
       if pq.size = Array.length pq.heap then
-        pq.heap <- grow pq.heap (max 16 (2 * pq.size)) 0;
+        pq.heap <- Ints.grown pq.heap (max 16 (2 * pq.size)) 0;
       pq.size <- pq.size + 1;
       up pq (pq.size - 1) a
     end

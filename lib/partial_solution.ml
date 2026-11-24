@@ -10,7 +10,7 @@ module Make (N : Types.NameType) (V : Types.VersionType) = struct
     mutable range : Ranges.t array;
     mutable decided : int array;
     mutable prev : int array;
-    mutable against : Ranges.t array;
+    mutable against : int array;
     mutable stood : int array;
     mutable version : V.t array;
     mutable length : int;
@@ -32,7 +32,7 @@ module Make (N : Types.NameType) (V : Types.VersionType) = struct
       range = Array.make 64 Ranges.empty;
       decided = Array.make 64 (-1);
       prev = Array.make 64 (-1);
-      against = Array.make 64 Ranges.empty;
+      against = Array.make 64 0;
       stood = Array.make 64 (-1);
       version = [||];
       length = 0;
@@ -49,22 +49,22 @@ module Make (N : Types.NameType) (V : Types.VersionType) = struct
 
   let rec room ps n =
     if n >= Array.length ps.last then begin
-      ps.last <- grown ps.last (-1);
+      ps.last <- Ints.grown ps.last (2 * Array.length ps.last) (-1);
       room ps n
     end
 
   let push ps n level from =
     let k = ps.length in
     if k = Array.length ps.name then begin
-      ps.name <- grown ps.name 0;
-      ps.level <- grown ps.level 0;
-      ps.from <- grown ps.from 0;
+      ps.name <- Ints.grown ps.name (2 * Array.length ps.name) 0;
+      ps.level <- Ints.grown ps.level (2 * Array.length ps.level) 0;
+      ps.from <- Ints.grown ps.from (2 * Array.length ps.from) 0;
       ps.has_pos <- grown ps.has_pos false;
       ps.range <- grown ps.range Ranges.empty;
-      ps.decided <- grown ps.decided (-1);
-      ps.prev <- grown ps.prev (-1);
-      ps.against <- grown ps.against Ranges.empty;
-      ps.stood <- grown ps.stood (-1)
+      ps.decided <- Ints.grown ps.decided (2 * Array.length ps.decided) (-1);
+      ps.prev <- Ints.grown ps.prev (2 * Array.length ps.prev) (-1);
+      ps.against <- Ints.grown ps.against (2 * Array.length ps.against) 0;
+      ps.stood <- Ints.grown ps.stood (2 * Array.length ps.stood) (-1)
     end;
     ps.name.(k) <- n;
     ps.level.(k) <- level;
@@ -145,12 +145,12 @@ module Make (N : Types.NameType) (V : Types.VersionType) = struct
   let contradicted = 1
   let undetermined = 2
 
-  let relation ps k vs : Ranges.relation =
-    if ps.stood.(k) >= 0 && ps.against.(k) == vs then
+  let relation ps (s : Store.t) k t vs : Ranges.relation =
+    if ps.stood.(k) >= 0 && s.ranges.(ps.against.(k)) == vs then
       match ps.stood.(k) with 0 -> Subset | 1 -> Disjoint | _ -> Overlaps
     else begin
       let r = Ranges.relation ps.range.(k) vs in
-      ps.against.(k) <- vs;
+      ps.against.(k) <- t;
       ps.stood.(k) <- (match r with Subset -> 0 | Disjoint -> 1 | Overlaps -> 2);
       r
     end
@@ -170,7 +170,7 @@ module Make (N : Types.NameType) (V : Types.VersionType) = struct
         let d = ps.decided.(k) in
         if d >= 0 then if Ranges.contains ps.version.(d) vs then neg else 1 - neg
         else
-          match relation ps k vs with
+          match relation ps s k t vs with
           | Disjoint -> 1 - neg
           | Subset ->
               (* Nothing forces an unselected name into [vs], but what has

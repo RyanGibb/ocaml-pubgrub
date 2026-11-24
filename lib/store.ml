@@ -52,7 +52,7 @@ module Make (N : Types.NameType) (V : Types.VersionType) = struct
   let name s i name =
     if i >= Array.length s.names then begin
       s.names <- grown s.names Root;
-      s.newest <- grown s.newest (-1)
+      s.newest <- Ints.grown s.newest (2 * Array.length s.newest) (-1)
     end;
     s.names.(i) <- name
 
@@ -65,11 +65,11 @@ module Make (N : Types.NameType) (V : Types.VersionType) = struct
   let push s signed range =
     let t = s.terms in
     if t = Array.length s.signed then begin
-      s.signed <- grown s.signed 0;
+      s.signed <- Ints.grown s.signed (2 * Array.length s.signed) 0;
       s.ranges <- grown s.ranges Ranges.empty;
-      s.owner <- grown s.owner 0;
-      s.older <- grown s.older unlinked;
-      s.newer <- grown s.newer unlinked
+      s.owner <- Ints.grown s.owner (2 * Array.length s.owner) 0;
+      s.older <- Ints.grown s.older (2 * Array.length s.older) unlinked;
+      s.newer <- Ints.grown s.newer (2 * Array.length s.newer) unlinked
     end;
     s.signed.(t) <- signed;
     s.ranges.(t) <- range;
@@ -81,12 +81,14 @@ module Make (N : Types.NameType) (V : Types.VersionType) = struct
     let i = s.count in
     (* [first] is read one past the newest *)
     if i + 2 >= Array.length s.first then begin
-      s.first <- grown s.first 0;
-      s.kind <- grown s.kind 0;
-      s.left <- grown s.left 0;
-      s.right <- grown s.right 0;
-      s.contradicted_at <- grown s.contradicted_at (-1);
-      s.contradicted_stamp <- grown s.contradicted_stamp (-1)
+      s.first <- Ints.grown s.first (2 * Array.length s.first) 0;
+      s.kind <- Ints.grown s.kind (2 * Array.length s.kind) 0;
+      s.left <- Ints.grown s.left (2 * Array.length s.left) 0;
+      s.right <- Ints.grown s.right (2 * Array.length s.right) 0;
+      s.contradicted_at <-
+        Ints.grown s.contradicted_at (2 * Array.length s.contradicted_at) (-1);
+      s.contradicted_stamp <-
+        Ints.grown s.contradicted_stamp (2 * Array.length s.contradicted_stamp) (-1)
     end;
     s.kind.(i) <- kind;
     s.left.(i) <- left;
