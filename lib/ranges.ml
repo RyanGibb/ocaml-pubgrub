@@ -7,38 +7,76 @@ end
 
 module Make (V : OrderedType) = struct
   type bound = Unbounded | Included of V.t | Excluded of V.t
-  type segment = bound * bound
 
-  (* Sorted, non-overlapping (lower, upper) segments, in an array so that
-     [contains] can search them. *)
-  type t = segment array
+  (* A set of versions is told by where it starts and stops, in ascending
+     order: a cut falls just before a version or just after it, and each one
+     crosses from outside the set to inside or back. [low] says whether
+     everything below the first cut is inside. The [i]th cut falls beside
+     [at.(i)], after it where [after.[i]] is ['a']. No two cuts fall in the
+     same place, so equal sets are told the same way, and the complement of a
+     set shares its cuts. *)
+  type t = { low : bool; at : V.t array; after : string }
 
-  let of_segments l = Array.of_list l
-  let segments = Array.to_list
-  let empty = [||]
-  let full = [| (Unbounded, Unbounded) |]
-
-  let equal_bound a b =
-    match (a, b) with
-    | Unbounded, Unbounded -> true
-    | Included a, Included b | Excluded a, Excluded b -> V.compare a b = 0
-    | _ -> false
+  let after a i = String.unsafe_get a.after i = 'a'
+  let empty = { low = false; at = [||]; after = "" }
+  let full = { low = true; at = [||]; after = "" }
+  let is_empty a = (not a.low) && Array.length a.at = 0
 
   let equal a b =
-    Array.length a = Array.length b
-    && Array.for_all2
-         (fun (lo1, hi1) (lo2, hi2) -> equal_bound lo1 lo2 && equal_bound hi1 hi2)
-         a b
+    a.low = b.low
+    && Array.length a.at = Array.length b.at
+    &&
+    let rec same i =
+      i < 0 || (after a i = after b i && V.compare a.at.(i) b.at.(i) = 0 && same (i - 1))
+    in
+    same (Array.length a.at - 1)
 
-  let is_empty a = Array.length a = 0
-  let singleton v = [| (Included v, Included v) |]
-  let higher_than v = [| (Included v, Unbounded) |]
-  let strictly_higher_than v = [| (Excluded v, Unbounded) |]
-  let lower_than v = [| (Unbounded, Included v) |]
-  let strictly_lower_than v = [| (Unbounded, Excluded v) |]
+  let singleton v = { low = false; at = [| v; v |]; after = "ba" }
+  let higher_than v = { low = false; at = [| v |]; after = "b" }
+  let strictly_higher_than v = { low = false; at = [| v |]; after = "a" }
+  let lower_than v = { low = true; at = [| v |]; after = "a" }
+  let strictly_lower_than v = { low = true; at = [| v |]; after = "b" }
+
+  (* Sorted segments with a gap between each and the next. *)
+  let of_segments l =
+    let low = match l with (Unbounded, _) :: _ -> true | _ -> false in
+    let cuts =
+      List.concat_map
+        (fun (lo, hi) ->
+          (match lo with
+            | Unbounded -> []
+            | Included v -> [ (v, false) ]
+            | Excluded v -> [ (v, true) ])
+          @
+          match hi with
+          | Unbounded -> []
+          | Included v -> [ (v, true) ]
+          | Excluded v -> [ (v, false) ])
+        l
+    in
+    {
+      low;
+      at = Array.of_list (List.map fst cuts);
+      after = String.concat "" (List.map (fun (_, a) -> if a then "a" else "b") cuts);
+    }
+
+  let segments a =
+    let n = Array.length a.at in
+    let lower i = if after a i then Excluded a.at.(i) else Included a.at.(i) in
+    let upper i = if after a i then Included a.at.(i) else Excluded a.at.(i) in
+    (* from the [i]th cut, which is where a segment starts *)
+    let rec from i =
+      if i >= n then []
+      else if i + 1 >= n then [ (lower i, Unbounded) ]
+      else (lower i, upper (i + 1)) :: from (i + 2)
+    in
+    if a.low then
+      if n = 0 then [ (Unbounded, Unbounded) ] else (Unbounded, upper 0) :: from 1
+    else from 0
 
   let between lo hi =
-    if V.compare lo hi >= 0 then empty else [| (Included lo, Excluded hi) |]
+    if V.compare lo hi >= 0 then empty
+    else { low = false; at = [| lo; hi |]; after = "bb" }
 
   (* The block of [pred]-satisfying versions of [sorted] around [current]
      names no version outside [sorted]: one listed later need not satisfy
@@ -76,181 +114,217 @@ module Make (V : OrderedType) = struct
     in
     of_segments (runs (List.rev_append lower (current :: upper)))
 
+  let rec ascending = function
+    | a :: (b :: _ as rest) -> V.compare a b < 0 && ascending rest
+    | _ -> true
+
   let of_list vs =
-    List.sort_uniq V.compare vs
-    |> List.map (fun v -> (Included v, Included v))
-    |> of_segments
+    let vs = Array.of_list (if ascending vs then vs else List.sort_uniq V.compare vs) in
+    let n = Array.length vs in
+    {
+      low = false;
+      at = Array.init (2 * n) (fun i -> vs.(i / 2));
+      after = String.init (2 * n) (fun i -> if i land 1 = 1 then 'a' else 'b');
+    }
 
-  let flip = function
-    | Unbounded -> Unbounded
-    | Included v -> Excluded v
-    | Excluded v -> Included v
+  let complement a = { a with low = not a.low }
 
-  (* Is lo <= hi, i.e. does this segment contain at least one point? *)
-  let valid lo hi =
-    match (lo, hi) with
-    | Unbounded, _ | _, Unbounded -> true
-    | Included a, Included b -> V.compare a b <= 0
-    | Included a, Excluded b | Excluded a, Included b | Excluded a, Excluded b ->
-        V.compare a b < 0
+  (* Whether [a]'s [i]th cut falls below [b]'s [j]th, in the same place, or
+     above it. *)
+  let compare_cuts a i b j =
+    let c = V.compare a.at.(i) b.at.(j) in
+    if c <> 0 then c else Bool.compare (after a i) (after b j)
 
-  (* Compare two lower bounds. Smaller = further left. *)
-  let cmp_lo a b =
-    match (a, b) with
-    | Unbounded, Unbounded -> 0
-    | Unbounded, _ -> -1
-    | _, Unbounded -> 1
-    | Included a, Included b | Excluded a, Excluded b -> V.compare a b
-    | Included a, Excluded b ->
-        let c = V.compare a b in
-        if c = 0 then -1 (* Included is tighter *) else c
-    | Excluded a, Included b ->
-        let c = V.compare a b in
-        if c = 0 then 1 else c
+  (* Every operation on two sets walks their cuts in order, keeping whether
+     it is inside each, and asks of a table whether that is inside the result:
+     bit [2 * in_a + in_b] of the table says. *)
+  let inside table in_a in_b =
+    (table lsr ((2 * Bool.to_int in_a) + Bool.to_int in_b)) land 1 = 1
 
-  (* Compare two upper bounds. Larger = further right. *)
-  let cmp_hi a b =
-    match (a, b) with
-    | Unbounded, Unbounded -> 0
-    | Unbounded, _ -> 1
-    | _, Unbounded -> -1
-    | Included a, Included b | Excluded a, Excluded b -> V.compare a b
-    | Included a, Excluded b ->
-        let c = V.compare a b in
-        if c = 0 then 1 (* Included extends further *) else c
-    | Excluded a, Included b ->
-        let c = V.compare a b in
-        if c = 0 then -1 else c
+  let union_table = 0b1110
+  let intersection_table = 0b1000
+  let difference_table = 0b0100
 
-  (* Can these two segments be merged? i.e. is there no gap between
-     upper bound hi and lower bound lo? *)
-  let adjacent_or_overlapping hi lo =
-    match (hi, lo) with
-    | Unbounded, _ | _, Unbounded -> true
-    | Included _, Included _ | Included _, Excluded _ | Excluded _, Included _ ->
-        (* At the same point, Included+Included overlap, and
-           Included+Excluded or Excluded+Included are adjacent *)
-        V.compare
-          (match hi with Included v | Excluded v -> v | Unbounded -> assert false)
-          (match lo with Included v | Excluded v -> v | Unbounded -> assert false)
-        >= 0
-    | Excluded a, Excluded b ->
-        (* Two excluded bounds at the same point leave a gap *)
-        V.compare a b > 0
+  let combine table a b =
+    let na = Array.length a.at and nb = Array.length b.at in
+    let low = inside table a.low b.low in
+    if na + nb = 0 then if low then full else empty
+    else begin
+      let at = Array.make (na + nb) (if na > 0 then a.at.(0) else b.at.(0)) in
+      let flags = Bytes.create (na + nb) in
+      let rec walk i j in_a in_b now n =
+        if i >= na && j >= nb then n
+        else
+          let c = if i >= na then 1 else if j >= nb then -1 else compare_cuts a i b j in
+          let in_a = if c <= 0 then not in_a else in_a
+          and in_b = if c >= 0 then not in_b else in_b in
+          let next = inside table in_a in_b in
+          if next <> now then begin
+            if c <= 0 then begin
+              at.(n) <- a.at.(i);
+              Bytes.unsafe_set flags n (String.unsafe_get a.after i)
+            end
+            else begin
+              at.(n) <- b.at.(j);
+              Bytes.unsafe_set flags n (String.unsafe_get b.after j)
+            end
+          end;
+          walk
+            (if c <= 0 then i + 1 else i)
+            (if c >= 0 then j + 1 else j)
+            in_a in_b next
+            (if next <> now then n + 1 else n)
+      in
+      let n = walk 0 0 a.low b.low low 0 in
+      {
+        low;
+        at = (if n = na + nb then at else Array.sub at 0 n);
+        after = Bytes.sub_string flags 0 n;
+      }
+    end
 
-  let complement a =
-    let rec aux lo = function
-      | [] -> ( match lo with Unbounded -> [] | _ -> [ (lo, Unbounded) ])
-      | (seg_lo, seg_hi) :: rest ->
-          let seg =
-            match seg_lo with
-            | Unbounded -> []
-            | _ ->
-                let hi = flip seg_lo in
-                if valid lo hi then [ (lo, hi) ] else []
-          in
-          seg @ aux (flip seg_hi) rest
-    in
-    match segments a with [] -> full | segments -> of_segments (aux Unbounded segments)
+  (* Whether [combine table a b] would hold anything, from the [i]th cut of
+     [a] and the [j]th of [b] on. Nothing here allocates. *)
+  let rec any table a b i j in_a in_b =
+    inside table in_a in_b
+    || (i < Array.length a.at || j < Array.length b.at)
+       &&
+       let c =
+         if i >= Array.length a.at then 1
+         else if j >= Array.length b.at then -1
+         else compare_cuts a i b j
+       in
+       any table a b
+         (if c <= 0 then i + 1 else i)
+         (if c >= 0 then j + 1 else j)
+         (if c <= 0 then not in_a else in_a)
+         (if c >= 0 then not in_b else in_b)
 
-  (* the segments of a list built newest first *)
-  let of_rev = function
-    | [] -> empty
-    | first :: _ as l ->
-        let n = List.length l in
-        let a = Array.make n first in
-        List.iteri (fun i seg -> a.(n - 1 - i) <- seg) l;
-        a
+  let any table a b = any table a b 0 0 a.low b.low
 
+  type relation = Subset | Disjoint | Overlaps
+
+  (* [inner] is whether anything of [a] has been seen inside [b], and [outer]
+     whether anything of it has outside. *)
+  let rec relate a b i j in_a in_b inner outer =
+    let inner = inner || (in_a && in_b) and outer = outer || (in_a && not in_b) in
+    if inner && outer then Overlaps
+    else if i >= Array.length a.at && ((not in_a) || j >= Array.length b.at) then
+      if outer then Disjoint else Subset
+    else
+      let c =
+        if i >= Array.length a.at then 1
+        else if j >= Array.length b.at then -1
+        else compare_cuts a i b j
+      in
+      relate a b
+        (if c <= 0 then i + 1 else i)
+        (if c >= 0 then j + 1 else j)
+        (if c <= 0 then not in_a else in_a)
+        (if c >= 0 then not in_b else in_b)
+        inner outer
+
+  let relation a b = relate a b 0 0 a.low b.low false false
+  let is_full a = a.low && Array.length a.at = 0
+
+  (* the cases that need no walk hand back one of the sets as it is *)
   let union a b =
-    (* Merge the two segment arrays by lower bound, collapsing each segment
-       into the last one taken where there is no gap between them *)
-    let na = Array.length a and nb = Array.length b in
-    let take ((s2, e2) as seg) = function
-      | (s1, e1) :: rest when adjacent_or_overlapping e1 s2 ->
-          (s1, if cmp_hi e1 e2 >= 0 then e1 else e2) :: rest
-      | acc -> seg :: acc
-    in
-    let rec aux i j acc =
-      if i < na && (j >= nb || cmp_lo (fst a.(i)) (fst b.(j)) <= 0) then
-        aux (i + 1) j (take a.(i) acc)
-      else if j < nb then aux i (j + 1) (take b.(j) acc)
-      else acc
-    in
-    of_rev (aux 0 0 [])
+    if is_empty b || is_full a then a
+    else if is_empty a || is_full b then b
+    else combine union_table a b
 
   let intersection a b =
-    (* Two-pointer walk: at each step, clip the current segments against
-       each other and advance whichever ends first. *)
-    let na = Array.length a and nb = Array.length b in
-    let rec aux i j acc =
-      if i >= na || j >= nb then acc
-      else
-        let ls, le = a.(i) and rs, re = b.(j) in
-        let lo = if cmp_lo ls rs >= 0 then ls else rs in
-        let advance_left = cmp_hi le re <= 0 in
-        let hi = if advance_left then le else re in
-        let acc = if valid lo hi then (lo, hi) :: acc else acc in
-        if advance_left then aux (i + 1) j acc else aux i (j + 1) acc
-    in
-    of_rev (aux 0 0 [])
+    if is_full b || is_empty a then a
+    else if is_full a || is_empty b then b
+    else combine intersection_table a b
 
-  (* [intersection]'s walk, stopping at the first segment it would keep *)
-  let is_disjoint a b =
-    let na = Array.length a and nb = Array.length b in
-    let rec aux i j =
-      i >= na || j >= nb
-      ||
-      let ls, le = a.(i) and rs, re = b.(j) in
-      let lo = if cmp_lo ls rs >= 0 then ls else rs in
-      let advance_left = cmp_hi le re <= 0 in
-      let hi = if advance_left then le else re in
-      (not (valid lo hi)) && if advance_left then aux (i + 1) j else aux i (j + 1)
-    in
-    aux 0 0
+  let difference a b =
+    if is_empty b || is_empty a then a
+    else if is_full b then empty
+    else combine difference_table a b
 
-  let difference a b = intersection a (complement b)
+  let is_disjoint a b = not (any intersection_table a b)
+  let subset_of a b = not (any difference_table a b)
 
-  (* The segments' lower bounds ascend, so those at or below [v] are a prefix,
-     and only the last of them can hold [v]. *)
-  let contains v a =
-    let lo_le = function
-      | Unbounded -> true
-      | Included l -> V.compare l v <= 0
-      | Excluded l -> V.compare l v < 0
-    in
-    let le_hi = function
-      | Unbounded -> true
-      | Included h -> V.compare v h <= 0
-      | Excluded h -> V.compare v h < 0
-    in
-    (* the first segment in [lo, hi) whose lower bound is above [v] *)
-    let rec search lo hi =
-      if lo >= hi then lo
-      else
-        let mid = (lo + hi) / 2 in
-        if lo_le (fst a.(mid)) then search (mid + 1) hi else search lo mid
-    in
-    let i = search 0 (Array.length a) in
-    i > 0 && le_hi (snd a.(i - 1))
+  (* The first cut of [a] in [lo, hi) that is not below [v]. *)
+  let rec search v a lo hi =
+    if lo >= hi then lo
+    else
+      let mid = (lo + hi) / 2 in
+      let c = V.compare a.at.(mid) v in
+      if c < 0 || (c = 0 && not (after a mid)) then search v a (mid + 1) hi
+      else search v a lo mid
 
-  let subset_of a b =
-    (* Every segment in a must be fully contained in some segment in b *)
-    let na = Array.length a and nb = Array.length b in
-    let rec aux i j =
-      if i >= na then true
-      else if j >= nb then false
-      else
-        let ss, se = a.(i) and cs, ce = b.(j) in
-        if cmp_lo cs ss <= 0 && cmp_hi se ce <= 0 then
-          (* subset segment fits in containing segment *)
-          aux (i + 1) j
-        else if not (valid ss ce) then
-          (* containing segment ends before subset segment starts, advance *)
-          aux i (j + 1)
-        else false
-    in
-    aux 0 0
+  (* The cuts below [v] are a prefix, and [v] is inside if crossing them from
+     [low] leaves it so. *)
+  let contains v a = a.low <> (search v a 0 (Array.length a.at) land 1 = 1)
+
+  let below a i v =
+    let c = V.compare a.at.(i) v in
+    c < 0 || (c = 0 && not (after a i))
+
+  (* [search v a 0 n] for one who knows where it came out for a version
+     listed just before [v]: at [i]. Lists mostly run in order, which puts
+     the answer a step or two away; [steps] bounds the walk. *)
+  let rec seek v a i steps =
+    if i < Array.length a.at && below a i v then
+      if steps = 0 then search v a (i + 1) (Array.length a.at)
+      else seek v a (i + 1) (steps - 1)
+    else if i > 0 && not (below a (i - 1) v) then
+      if steps = 0 then search v a 0 (i - 1) else seek v a (i - 1) (steps - 1)
+    else i
+
+  let rec count a i c = function
+    | [] -> c
+    | v :: vs ->
+        let i = seek v a i 4 in
+        count a i (if a.low <> (i land 1 = 1) then c + 1 else c) vs
+
+  let count vs a = count a 0 0 vs
+
+  let rec filter a i kept = function
+    | [] -> List.rev kept
+    | v :: vs ->
+        let i = seek v a i 4 in
+        filter a i (if a.low <> (i land 1 = 1) then v :: kept else kept) vs
+
+  let filter vs a = filter a 0 [] vs
+
+  (* The first cut of [a] in [lo, hi) that is at or above [v]. *)
+  let rec first_at v a lo hi =
+    if lo >= hi then lo
+    else
+      let mid = (lo + hi) / 2 in
+      if V.compare a.at.(mid) v < 0 then first_at v a (mid + 1) hi
+      else first_at v a lo mid
+
+  (* A set without [v] gains it by crossing in just before [v] and out just
+     after it, or, where it has a cut in either place already, by losing that
+     cut. *)
+  let add v a =
+    if contains v a then a
+    else begin
+      let n = Array.length a.at in
+      let i = first_at v a 0 n in
+      let beside k flag = k < n && V.compare a.at.(k) v = 0 && after a k = flag in
+      let before = beside i false in
+      let k = if before then i + 1 else i in
+      let rest = if beside k true then k + 1 else k in
+      let fresh = (if before then 0 else 1) + if rest > k then 0 else 1 in
+      let m = i + fresh + (n - rest) in
+      if m = 0 then if a.low then full else empty
+      else begin
+        let at = Array.make m v in
+        Array.blit a.at 0 at 0 i;
+        Array.blit a.at rest at (i + fresh) (n - rest);
+        let flags = Bytes.create m in
+        Bytes.blit_string a.after 0 flags 0 i;
+        if not before then Bytes.set flags i 'b';
+        if rest = k then Bytes.set flags (i + fresh - 1) 'a';
+        Bytes.blit_string a.after rest flags (i + fresh) (n - rest);
+        { low = a.low; at; after = Bytes.unsafe_to_string flags }
+      end
+    end
 
   let pp fmt a =
     match segments a with

@@ -25,7 +25,24 @@ module Make (V : OrderedType) : sig
   val equal : t -> t -> bool
   val is_empty : t -> bool
   val contains : V.t -> t -> bool
+
+  val add : V.t -> t -> t
+  (** [add v a]: [union (singleton v) a]. *)
+
+  val count : V.t list -> t -> int
+  (** [count vs a]: how many of [vs] [a] contains. Quickest for [vs] in order. *)
+
+  val filter : V.t list -> t -> V.t list
+  (** [filter vs a]: those of [vs] that [a] contains, in the order they are in. *)
+
   val subset_of : t -> t -> bool
   val is_disjoint : t -> t -> bool
+
+  type relation = Subset | Disjoint | Overlaps
+
+  val relation : t -> t -> relation
+  (** [relation a b]: [Subset] where [subset_of a b], which the empty [a] is of any [b];
+      otherwise [Disjoint] where [is_disjoint a b]. *)
+
   val pp : Format.formatter -> t -> unit
 end
