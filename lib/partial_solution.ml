@@ -16,6 +16,11 @@ module Make (N : Types.NameType) (V : Types.VersionType) = struct
        still open to it *)
     has_pos : bool;
     range : Ranges.t;
+    (* the range last set against [range], and how the two stood, or -1: a
+       name's incompatibilities often share a range, and are looked at one
+       after another *)
+    mutable against : Ranges.t;
+    mutable stood : int;
     decided : V.t option; (* the version the Decision up to this one chose *)
   }
 
@@ -83,6 +88,8 @@ module Make (N : Types.NameType) (V : Types.VersionType) = struct
               assignment = a;
               has_pos = selects e.has_pos a;
               range = narrow e.range a;
+              against = Ranges.empty;
+              stood = -1;
               decided = (match a with Decision (_, v) -> Some v | _ -> e.decided);
             }
           else
@@ -92,6 +99,8 @@ module Make (N : Types.NameType) (V : Types.VersionType) = struct
               assignment = a;
               has_pos = selects false a;
               range = narrow Ranges.full a;
+              against = Ranges.empty;
+              stood = -1;
               decided = (match a with Decision (_, v) -> Some v | _ -> None);
             }
         in
@@ -146,6 +155,16 @@ module Make (N : Types.NameType) (V : Types.VersionType) = struct
 
   let root_selected ps = ps.root <> None
 
+  let relation e vs : Ranges.relation =
+    if e.stood >= 0 && e.against == vs then
+      match e.stood with 0 -> Subset | 1 -> Disjoint | _ -> Overlaps
+    else begin
+      let r = Ranges.relation e.range vs in
+      e.against <- vs;
+      e.stood <- (match r with Subset -> 0 | Disjoint -> 1 | Overlaps -> 2);
+      r
+    end
+
   let term_status ps (pol, name, vs) =
     match name with
     | Root -> (
@@ -168,7 +187,7 @@ module Make (N : Types.NameType) (V : Types.VersionType) = struct
           match e.decided with
           | Some v -> if Ranges.contains v vs then within else without
           | None -> (
-              match Ranges.relation e.range vs with
+              match relation e vs with
               | Disjoint -> without
               | Subset ->
                   (* Nothing forces an unselected name into [vs], but what has

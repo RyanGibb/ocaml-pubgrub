@@ -92,6 +92,10 @@ module Make (N : NameType) (V : VersionType) = struct
     mutable numbers : known NameMap.t;
     mutable known : known array; (* by number; nothing at 0 *)
     mutable recent : known array;
+    (* for the version whose dependencies are being added, the ranges it has
+       joined and what they became, so that dependencies shared by the same
+       versions share one range *)
+    mutable joined : (Ranges.t * Ranges.t) list;
     mutable count : int;
   }
 
@@ -374,7 +378,13 @@ module Make (N : NameType) (V : VersionType) = struct
     else
       let range =
         match dense with
-        | None -> Ranges.add version old_range
+        | None -> (
+            match List.assq_opt old_range state.joined with
+            | Some range -> range
+            | None ->
+                let range = Ranges.add version old_range in
+                state.joined <- (old_range, range) :: state.joined;
+                range)
         | Some dense ->
             let named v = V.compare v version = 0 || Ranges.contains v old_range in
             Ranges.union old_range
@@ -461,6 +471,7 @@ module Make (N : NameType) (V : VersionType) = struct
             if Ranges.contains version k.asked then []
             else begin
               k.asked <- Ranges.add version k.asked;
+              state.joined <- [];
               List.filter_map
                 (add_dependency ?dense ~vers state name n version)
                 (deps n version)
@@ -534,6 +545,7 @@ module Make (N : NameType) (V : VersionType) = struct
               stale = false;
               asked = Ranges.empty;
             };
+        joined = [];
         count = 0;
       }
     in
