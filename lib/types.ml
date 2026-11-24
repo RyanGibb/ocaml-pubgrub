@@ -41,9 +41,17 @@ module Make (N : NameType) (V : VersionType) = struct
     | RootDependency of (name * Ranges.t)
     | Derived of incompatibility * incompatibility
 
-  and incompatibility = { terms : term list; cause : cause }
+  and incompatibility = {
+    terms : term list;
+    cause : cause;
+    (* the decision level at which a term was last found contradicted, and
+       that level's stamp at the time; -1 before any was *)
+    mutable contradicted_at : int;
+    mutable contradicted_stamp : int;
+  }
 
-  let incompatibility terms cause = { terms; cause }
+  let incompatibility terms cause =
+    { terms; cause; contradicted_at = -1; contradicted_stamp = -1 }
 
   type decision_level = int
   type term_status = Satisfied | Contradicted | Undetermined
@@ -77,7 +85,7 @@ module Make (N : NameType) (V : VersionType) = struct
     | Derived (i1, i2) ->
         Format.fprintf fmt "(%a and %a)" pp_incompatibility i1 pp_incompatibility i2
 
-  and pp_incompatibility fmt { terms; cause } =
+  and pp_incompatibility fmt { terms; cause; _ } =
     Format.fprintf fmt "(terms: %a, cause: %a)" pp_terms terms pp_cause cause
 
   let pp_incompatibilities fmt incomps =

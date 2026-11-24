@@ -75,6 +75,11 @@ module Make (N : NameType) (V : VersionType) = struct
     incomps : Incomp.t;
     dependencies : dependency Pairs.t;
     mutable decision_level : decision_level;
+    (* A stamp for each decision level, new each time the level is entered, so
+       that what was learnt at a level can be told from what was learnt at an
+       earlier visit to it, which a backtrack undid. *)
+    mutable stamps : int array;
+    mutable stamped : int;
     partial_solution : PS.t;
     (* Candidates for the next decision, prioritised by the number of
        available versions remaining under the current constraints. They are
@@ -208,6 +213,28 @@ module Make (N : NameType) (V : VersionType) = struct
       crossed "has been undone by" affected k.affected
     end
 
+  let enter_level state level =
+    if level >= Array.length state.stamps then begin
+      let stamps = Array.make (2 * level) 0 in
+      Array.blit state.stamps 0 stamps 0 (Array.length state.stamps);
+      state.stamps <- stamps
+    end;
+    state.stamped <- state.stamped + 1;
+    state.stamps.(level) <- state.stamped;
+    state.decision_level <- level
+
+  (* A contradicted term stays so until a backtrack undoes the level it was
+     found at, so its incompatibility need not be looked at again till then,
+     as pubgrub-rs's contradicted_incompatibilities has it. *)
+  let contradicted state incomp =
+    incomp.contradicted_at >= 0
+    && incomp.contradicted_at <= state.decision_level
+    && state.stamps.(incomp.contradicted_at) = incomp.contradicted_stamp
+
+  let set_contradicted state incomp =
+    incomp.contradicted_at <- state.decision_level;
+    incomp.contradicted_stamp <- state.stamps.(state.decision_level)
+
   (* Push an assignment onto the partial solution at the current decision
      level. *)
   let add_assignment state assignment =
@@ -280,6 +307,8 @@ module Make (N : NameType) (V : VersionType) = struct
 
   and incompat_propagation state changed = function
     | Incomp.End -> unit_propagation state changed
+    | Link { incomp; older = incomps; _ } when contradicted state incomp ->
+        incompat_propagation state changed incomps
     | Link { incomp; older = incomps; _ } -> (
         match PS.incompatibility_status state.partial_solution incomp with
         | All_satisfied -> (
@@ -299,10 +328,14 @@ module Make (N : NameType) (V : VersionType) = struct
               debug_printf "new assignment on level %d: %a\n" state.decision_level
                 PS.pp_assignment assignment;
             add_assignment state assignment;
+            (* which contradicts [term] *)
+            set_contradicted state incomp;
             let _, name, _ = term in
             incompat_propagation state (name :: changed) incomps
-        | Some_contradicted | Incomp_undetermined ->
-            incompat_propagation state changed incomps)
+        | Some_contradicted ->
+            set_contradicted state incomp;
+            incompat_propagation state changed incomps
+        | Incomp_undetermined -> incompat_propagation state changed incomps)
 
   (* a negative term over the empty range can never be violated: drop it *)
   let drop_tautologies =
@@ -438,7 +471,7 @@ module Make (N : NameType) (V : VersionType) = struct
               debug_printf "dependency incompatibilities\n\t%a\n" pp_incompatibilities
                 dep_incomps;
           let level = state.decision_level in
-          state.decision_level <- level + 1;
+          enter_level state (level + 1);
           add_assignment state (PS.Decision (name, version));
           let conflict =
             List.find_opt
@@ -483,6 +516,8 @@ module Make (N : NameType) (V : VersionType) = struct
         incomps = Incomp.create ();
         dependencies = Pairs.create 64;
         decision_level = 0;
+        stamps = Array.make 64 0;
+        stamped = 0;
         partial_solution = PS.create ();
         candidates = PQ.create ();
         outdated = [];
