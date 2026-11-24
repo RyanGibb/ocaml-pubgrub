@@ -23,13 +23,15 @@ module Make (V : OrderedType) = struct
   let is_empty a = (not a.low) && Array.length a.at = 0
 
   let equal a b =
-    a.low = b.low
-    && Array.length a.at = Array.length b.at
-    &&
-    let rec same i =
-      i < 0 || (after a i = after b i && V.compare a.at.(i) b.at.(i) = 0 && same (i - 1))
-    in
-    same (Array.length a.at - 1)
+    a == b
+    || a.low = b.low
+       && Array.length a.at = Array.length b.at
+       &&
+       let rec same i =
+         i < 0
+         || (after a i = after b i && V.compare a.at.(i) b.at.(i) = 0 && same (i - 1))
+       in
+       same (Array.length a.at - 1)
 
   let singleton v = { low = false; at = [| v; v |]; after = "ba" }
   let higher_than v = { low = false; at = [| v |]; after = "b" }
@@ -132,7 +134,7 @@ module Make (V : OrderedType) = struct
   (* Whether [a]'s [i]th cut falls below [b]'s [j]th, in the same place, or
      above it. *)
   let compare_cuts a i b j =
-    let c = V.compare a.at.(i) b.at.(j) in
+    let c = V.compare (Array.unsafe_get a.at i) (Array.unsafe_get b.at j) in
     if c <> 0 then c else Bool.compare (after a i) (after b j)
 
   (* Every operation on two sets walks their cuts in order, keeping whether
@@ -251,7 +253,7 @@ module Make (V : OrderedType) = struct
     if lo >= hi then lo
     else
       let mid = (lo + hi) / 2 in
-      let c = V.compare a.at.(mid) v in
+      let c = V.compare (Array.unsafe_get a.at mid) v in
       if c < 0 || (c = 0 && not (after a mid)) then search v a (mid + 1) hi
       else search v a lo mid
 
@@ -260,7 +262,7 @@ module Make (V : OrderedType) = struct
   let contains v a = a.low <> (search v a 0 (Array.length a.at) land 1 = 1)
 
   let below a i v =
-    let c = V.compare a.at.(i) v in
+    let c = V.compare (Array.unsafe_get a.at i) v in
     c < 0 || (c = 0 && not (after a i))
 
   (* [search v a 0 n] for one who knows where it came out for a version
@@ -295,7 +297,7 @@ module Make (V : OrderedType) = struct
     if lo >= hi then lo
     else
       let mid = (lo + hi) / 2 in
-      if V.compare a.at.(mid) v < 0 then first_at v a (mid + 1) hi
+      if V.compare (Array.unsafe_get a.at mid) v < 0 then first_at v a (mid + 1) hi
       else first_at v a lo mid
 
   (* A set without [v] gains it by crossing in just before [v] and out just
