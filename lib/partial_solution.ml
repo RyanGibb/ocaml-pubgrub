@@ -172,8 +172,9 @@ module Make (N : Types.NameType) (V : Types.VersionType) = struct
     | Name n -> (
         let has_positive, sr = name_range ps n in
         match (has_positive, pol) with
-        | false, Pos -> Contradicted
-        (* Nothing forces an unselected name into [vs]. *)
+        (* Nothing forces an unselected name into [vs], but what has been
+           ruled out for it may keep it out. *)
+        | false, Pos -> if Ranges.is_disjoint sr vs then Contradicted else Undetermined
         | false, Neg -> if Ranges.is_disjoint sr vs then Satisfied else Undetermined
         | true, _ ->
             if Ranges.subset_of sr vs then

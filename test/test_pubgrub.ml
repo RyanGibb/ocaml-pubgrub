@@ -268,21 +268,6 @@ let%expect_test "conflict - partial satisfier" =
     solution: (0: Derivation foo 1.0.0 ∪ 1.1.0 due to incompatibility (terms: {Root *, not foo 1.0.0 ∪ 1.1.0}, cause: dependency root -> foo 1.0.0 ∪ 1.1.0)), (0: Derivation target 2.0.0 due to incompatibility (terms: {Root *, not target 2.0.0}, cause: dependency root -> target 2.0.0)), (0: Decision root)
     new assignment on level 0: Derivation not shared 1.0.0 due to incompatibility (terms: {shared 1.0.0, not target 1.0.0}, cause: dependency shared 1.0.0 -> target 1.0.0)
     unit propagation on: shared
-    deciding on target: 2.0.0
-    trying version 2.0.0
-    assignment on level 1: Decision target 2.0.0
-    unit propagation on: target
-    deciding on foo: 1.0.0 ∪ 1.1.0
-    trying version 1.1.0
-    assignment on level 2: Decision foo 1.1.0
-    unit propagation on: foo
-    new assignment on level 2: Derivation left 1.0.0 due to incompatibility (terms: {foo 1.1.0, not left 1.0.0}, cause: dependency foo 1.1.0 -> left 1.0.0)
-    new assignment on level 2: Derivation right 1.0.0 due to incompatibility (terms: {foo 1.1.0, not right 1.0.0}, cause: dependency foo 1.1.0 -> right 1.0.0)
-    unit propagation on: right
-    conflict resolution on: (terms: {right 1.0.0, not shared 1.0.0}, cause: dependency right 1.0.0 -> shared 1.0.0)
-    satisfiying assignment on level 2: Derivation right 1.0.0 due to incompatibility (terms: {foo 1.1.0, not right 1.0.0}, cause: dependency foo 1.1.0 -> right 1.0.0)
-    backtracking to level 0
-    solution: (0: Derivation not shared 1.0.0 due to incompatibility (terms: {shared 1.0.0, not target 1.0.0}, cause: dependency shared 1.0.0 -> target 1.0.0)), (0: Derivation foo 1.0.0 ∪ 1.1.0 due to incompatibility (terms: {Root *, not foo 1.0.0 ∪ 1.1.0}, cause: dependency root -> foo 1.0.0 ∪ 1.1.0)), (0: Derivation target 2.0.0 due to incompatibility (terms: {Root *, not target 2.0.0}, cause: dependency root -> target 2.0.0)), (0: Decision root)
     new assignment on level 0: Derivation not right 1.0.0 due to incompatibility (terms: {right 1.0.0, not shared 1.0.0}, cause: dependency right 1.0.0 -> shared 1.0.0)
     unit propagation on: right
     new assignment on level 0: Derivation not foo 1.1.0 due to incompatibility (terms: {foo 1.1.0, not right 1.0.0}, cause: dependency foo 1.1.0 -> right 1.0.0)
@@ -507,6 +492,10 @@ let%expect_test "partial satisfier - joint constraints" =
     trying version 1
     assignment on level 1: Decision b 1
     unit propagation on: b
+    new assignment on level 1: Derivation not z 2 due to incompatibility (terms: {z 2, not b 2}, cause: dependency z 2 -> b 2)
+    unit propagation on: z
+    new assignment on level 1: Derivation not z 3 due to incompatibility (terms: {z 3, not c 2}, cause: dependency z 3 -> c 2)
+    unit propagation on: z
     deciding on c: 1
     trying version 1
     assignment on level 2: Decision c 1
@@ -705,33 +694,12 @@ let%expect_test "conflict - negative satisfier of a positive term" =
     solution: (0: Derivation foo 1 ∪ 2 due to incompatibility (terms: {Root *, not foo 1 ∪ 2}, cause: dependency root -> foo 1 ∪ 2)), (0: Derivation baz 1 due to incompatibility (terms: {Root *, not baz 1}, cause: dependency root -> baz 1)), (0: Derivation bar 2 due to incompatibility (terms: {Root *, not bar 2}, cause: dependency root -> bar 2)), (0: Decision root)
     new assignment on level 0: Derivation not mid 1 due to incompatibility (terms: {mid 1, not baz 2}, cause: dependency mid 1 -> baz 2)
     unit propagation on: mid
-    deciding on bar: 2
-    trying version 2
-    assignment on level 1: Decision bar 2
-    unit propagation on: bar
-    deciding on baz: 1
-    trying version 1
-    assignment on level 2: Decision baz 1
-    unit propagation on: baz
-    deciding on foo: 1 ∪ 2
-    trying version 2
-    assignment on level 3: Decision foo 2
-    unit propagation on: foo
-    new assignment on level 3: Derivation opt 1 ∪ 2 due to incompatibility (terms: {foo 2, not opt 1 ∪ 2}, cause: dependency foo 2 -> opt 1 ∪ 2)
+    new assignment on level 0: Derivation not opt 1 due to incompatibility (terms: {opt 1, not mid 1}, cause: dependency opt 1 -> mid 1)
     unit propagation on: opt
-    new assignment on level 3: Derivation not opt 1 due to incompatibility (terms: {opt 1, not mid 1}, cause: dependency opt 1 -> mid 1)
-    conflict resolution on: (terms: {opt 2, not bar 1}, cause: dependency opt 2 -> bar 1)
-    satisfiying assignment on level 3: Derivation not opt 1 due to incompatibility (terms: {opt 1, not mid 1}, cause: dependency opt 1 -> mid 1)
-    prior cause (terms: {not bar 1, not mid 1, opt 1 ∪ 2}, cause: ((terms: {opt 2, not bar 1}, cause: dependency opt 2 -> bar 1) and (terms: {opt 1, not mid 1}, cause: dependency opt 1 -> mid 1)))
-    conflict resolution on: (terms: {not bar 1, not mid 1, opt 1 ∪ 2}, cause: ((terms: {opt 2, not bar 1}, cause: dependency opt 2 -> bar 1) and (terms: {opt 1, not mid 1}, cause: dependency opt 1 -> mid 1)))
-    satisfiying assignment on level 3: Derivation opt 1 ∪ 2 due to incompatibility (terms: {foo 2, not opt 1 ∪ 2}, cause: dependency foo 2 -> opt 1 ∪ 2)
-    backtracking to level 0
-    solution: (0: Derivation not mid 1 due to incompatibility (terms: {mid 1, not baz 2}, cause: dependency mid 1 -> baz 2)), (0: Derivation foo 1 ∪ 2 due to incompatibility (terms: {Root *, not foo 1 ∪ 2}, cause: dependency root -> foo 1 ∪ 2)), (0: Derivation baz 1 due to incompatibility (terms: {Root *, not baz 1}, cause: dependency root -> baz 1)), (0: Derivation bar 2 due to incompatibility (terms: {Root *, not bar 2}, cause: dependency root -> bar 2)), (0: Decision root)
-    new incompatibility (terms: {not bar 1, not mid 1, opt 1 ∪ 2}, cause: ((terms: {opt 2, not bar 1}, cause: dependency opt 2 -> bar 1) and (terms: {opt 1, not mid 1}, cause: dependency opt 1 -> mid 1)))
-    new assignment on level 0: Derivation not opt 1 ∪ 2 due to incompatibility (terms: {not bar 1, not mid 1, opt 1 ∪ 2}, cause: ((terms: {opt 2, not bar 1}, cause: dependency opt 2 -> bar 1) and (terms: {opt 1, not mid 1}, cause: dependency opt 1 -> mid 1)))
-    unit propagation on: opt
+    new assignment on level 0: Derivation not opt 2 due to incompatibility (terms: {opt 2, not bar 1}, cause: dependency opt 2 -> bar 1)
     new assignment on level 0: Derivation not foo 2 due to incompatibility (terms: {foo 2, not opt 1 ∪ 2}, cause: dependency foo 2 -> opt 1 ∪ 2)
     unit propagation on: foo
+    unit propagation on: opt
     deciding on bar: 2
     trying version 2
     assignment on level 1: Decision bar 2
