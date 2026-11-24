@@ -1,36 +1,95 @@
-module Make (N : Types.NameType) (P : Set.OrderedType) = struct
-  module NMap = Map.Make (N)
+module Make (N : Types.NameType) = struct
+  (* A binary heap of names' numbers in the first [size] cells of [heap].
+     By number: the name, its priority, and the cell its number is in, or -1. *)
+  type t = {
+    mutable size : int;
+    mutable heap : int array;
+    mutable names : N.t array;
+    mutable priority : int array;
+    mutable cell : int array;
+  }
 
-  module Entry = struct
-    type t = P.t * N.t
+  let create () = { size = 0; heap = [||]; names = [||]; priority = [||]; cell = [||] }
 
-    let compare (p1, n1) (p2, n2) =
-      let c = P.compare p1 p2 in
-      if c <> 0 then c else N.compare n1 n2
-  end
+  let before pq a b =
+    let p = pq.priority.(a) and q = pq.priority.(b) in
+    p < q || (p = q && N.compare pq.names.(a) pq.names.(b) < 0)
 
-  module EntrySet = Set.Make (Entry)
+  let place pq i a =
+    pq.heap.(i) <- a;
+    pq.cell.(a) <- i
 
-  type t = { priority : P.t NMap.t; by_priority : EntrySet.t }
+  (* Put [a] in cell [i], which is free, or above it. *)
+  let rec up pq i a =
+    let parent = (i - 1) / 2 in
+    if i > 0 && before pq a pq.heap.(parent) then begin
+      place pq i pq.heap.(parent);
+      up pq parent a
+    end
+    else place pq i a
 
-  let empty = { priority = NMap.empty; by_priority = EntrySet.empty }
+  (* Put [a] in cell [i], which is free, or below it. *)
+  let rec down pq i a =
+    let left = (2 * i) + 1 in
+    if left >= pq.size then place pq i a
+    else
+      let right = left + 1 in
+      let child =
+        if right < pq.size && before pq pq.heap.(right) pq.heap.(left) then right
+        else left
+      in
+      if before pq pq.heap.(child) a then begin
+        place pq i pq.heap.(child);
+        down pq child a
+      end
+      else place pq i a
 
-  let insert pq n p =
-    {
-      priority = NMap.add n p pq.priority;
-      by_priority = EntrySet.add (p, n) pq.by_priority;
-    }
+  let grow a n fill =
+    let b = Array.make n fill in
+    Array.blit a 0 b 0 (Array.length a);
+    b
 
-  let remove pq n =
-    match NMap.find_opt n pq.priority with
-    | None -> pq
-    | Some p ->
-        {
-          priority = NMap.remove n pq.priority;
-          by_priority = EntrySet.remove (p, n) pq.by_priority;
-        }
+  let set pq a n p =
+    if a >= Array.length pq.cell then begin
+      let room = max (a + 1) (max 16 (2 * Array.length pq.cell)) in
+      pq.names <- grow pq.names room n;
+      pq.priority <- grow pq.priority room 0;
+      pq.cell <- grow pq.cell room (-1)
+    end;
+    if pq.names.(a) != n then pq.names.(a) <- n;
+    pq.priority.(a) <- p;
+    let i = pq.cell.(a) in
+    if i >= 0 then begin
+      (* one of these leaves it where it is *)
+      up pq i a;
+      down pq pq.cell.(a) a
+    end
+    else begin
+      if pq.size = Array.length pq.heap then
+        pq.heap <- grow pq.heap (max 16 (2 * pq.size)) 0;
+      pq.size <- pq.size + 1;
+      up pq (pq.size - 1) a
+    end
 
-  let update pq n p = insert (remove pq n) n p
-  let min_elt pq = EntrySet.min_elt_opt pq.by_priority
-  let to_list pq = EntrySet.elements pq.by_priority
+  let remove pq a =
+    let i = if a < Array.length pq.cell then pq.cell.(a) else -1 in
+    if i >= 0 then begin
+      pq.cell.(a) <- -1;
+      pq.size <- pq.size - 1;
+      if i < pq.size then begin
+        let last = pq.heap.(pq.size) in
+        up pq i last;
+        down pq pq.cell.(last) last
+      end
+    end
+
+  let is_empty pq = pq.size = 0
+  let min_elt pq = pq.names.(pq.heap.(0))
+
+  let to_list pq =
+    List.sort
+      (fun (p, n) (p', n') ->
+        let c = Int.compare p p' in
+        if c <> 0 then c else N.compare n n')
+      (List.init pq.size (fun i -> (pq.priority.(pq.heap.(i)), pq.names.(pq.heap.(i)))))
 end

@@ -20,138 +20,204 @@ module Make (N : NameType) (V : VersionType) = struct
   module Incomp = Incompatibilities.Make (N) (V)
   module NameMap = Map.Make (N)
 
-  (* A candidate's tier, then its count of versions. *)
-  module PQ =
-    Priority_queue.Make
-      (N)
-      (struct
-        type t = int * int
+  module PQ = Priority_queue.Make (struct
+    type t = name
 
-        let compare (t, c) (t', c') =
-          let x = Int.compare t t' in
-          if x <> 0 then x else Int.compare c c'
-      end)
+    let compare a b =
+      match (a, b) with
+      | Root, Root -> 0
+      | Root, _ -> -1
+      | _, Root -> 1
+      | Name (_, a), Name (_, b) -> N.compare a b
+
+    let pp = pp_name
+  end)
+
+  (* A candidate's priority is its tier, then its count of versions. *)
+  let count_bits = 40
+  let priority tier count = (tier lsl count_bits) lor count
+  let count_of priority = priority land ((1 lsl count_bits) - 1)
 
   (* uv's CONFLICT_THRESHOLD *)
   let conflict_threshold = 5
 
-  module DepMap = Map.Make (struct
-    type t = N.t * N.t
+  (* What the solver keeps for one name. *)
+  type known = {
+    name : name;
+    (* how many conflicts undid its decision, and how many conflicts its
+       decision took part in, as uv's ConflictTracker counts *)
+    mutable affected : int;
+    mutable culprit : int;
+    (* its priority among the candidates, or -1 *)
+    mutable queued : int;
+    (* whether that priority is out of date *)
+    mutable stale : bool;
+    (* the versions whose dependencies have been asked *)
+    mutable asked : Ranges.t;
+  }
 
-    let compare (a, b) (c, d) =
-      let x = N.compare a c in
-      if x <> 0 then x else N.compare b d
+  (* by the numbers of depender and dependency *)
+  module Pairs = Hashtbl.Make (struct
+    type t = int
+
+    let equal = Int.equal
+    let hash i = i land max_int
   end)
 
+  let pair i j = (i lsl 31) lor j
+
+  (* the dependency incompatibilities in the pool for one depender and
+     dependency *)
+  type dependency = { mutable held : (incompatibility * Incomp.handle) list }
+
+  (* The state changes in place. Only the partial solution is ever undone. *)
   type state = {
     incomps : Incomp.t;
-    (* the dependency incompatibilities in [incomps], by depender and dependency *)
-    dep_incomps : incompatibility list DepMap.t;
-    decision_level : decision_level;
+    dependencies : dependency Pairs.t;
+    mutable decision_level : decision_level;
     partial_solution : PS.t;
     (* Candidates for the next decision, prioritised by the number of
-       available versions remaining under the current constraints. *)
+       available versions remaining under the current constraints. They are
+       brought up to date only when a decision is due: [refresh]. *)
     candidates : PQ.t;
+    mutable outdated : known list;
     (* whether conflicts reorder decisions, which they do where no [next] hook
        orders them *)
     bump : bool;
-    (* for each name, how many conflicts undid its decision, and how many
-       conflicts its decision took part in, as uv's ConflictTracker counts *)
-    affected : int NameMap.t;
-    culprit : int NameMap.t;
+    mutable numbers : known NameMap.t;
+    mutable known : known array; (* by number; nothing at 0 *)
+    mutable recent : known array;
+    mutable count : int;
   }
 
-  let add_incomp state incomp = { state with incomps = Incomp.add incomp state.incomps }
-  let add_incomps state incomps = List.fold_left add_incomp state incomps
+  (* [n] with its number, which is a new one where [n] is new. [recent]
+     saves most of the searches: a hash picks the cell [n] would be in, and
+     [N.compare] says whether it is, so that a hash at odds with [N.compare]
+     costs only the search. *)
+  let intern state n =
+    let cell = Hashtbl.hash n land (Array.length state.recent - 1) in
+    match state.recent.(cell) with
+    | { name = Name (_, m) as name; _ } when N.compare m n = 0 -> name
+    | _ ->
+        let k =
+          match NameMap.find_opt n state.numbers with
+          | Some k -> k
+          | None ->
+              let i = state.count + 1 in
+              let k =
+                {
+                  name = Name (i, n);
+                  affected = 0;
+                  culprit = 0;
+                  queued = -1;
+                  stale = false;
+                  asked = Ranges.empty;
+                }
+              in
+              let held = Array.length state.known in
+              if i >= held then begin
+                let known = Array.make (max 16 (2 * held)) k in
+                Array.blit state.known 0 known 0 held;
+                state.known <- known
+              end;
+              state.known.(i) <- k;
+              state.count <- i;
+              state.numbers <- NameMap.add n k state.numbers;
+              (* room for the names to fall mostly in cells of their own *)
+              if 4 * i > Array.length state.recent then
+                state.recent <-
+                  Array.make (4 * Array.length state.recent) state.recent.(cell);
+              k
+        in
+        state.recent.(Hashtbl.hash n land (Array.length state.recent - 1)) <- k;
+        k.name
+
+  let add_incomp state incomp = ignore (Incomp.add state.incomps incomp : Incomp.handle)
 
   (* As uv does, a name conflicts have often undone is decided before the
      rest, so that its next conflict undoes fewer decisions, and then one
      that has often caused conflicts. *)
-  let tier state n =
-    let past tally =
-      Option.value ~default:0 (NameMap.find_opt n tally) >= conflict_threshold
-    in
+  let tier state k =
     if not state.bump then 2
-    else if past state.affected then 0
-    else if past state.culprit then 1
+    else if k.affected >= conflict_threshold then 0
+    else if k.culprit >= conflict_threshold then 1
     else 2
 
-  (* [n]'s tier, and its count of available versions in the current partial
-     solution. *)
-  let count_for ~vers state n =
-    let _, sr = PS.name_range state.partial_solution n in
-    (tier state n, List.length (List.filter (fun v -> Ranges.contains v sr) (vers n)))
+  (* [k]'s priority: its tier, then its count of available versions in the
+     current partial solution. *)
+  let priority_of ~vers state k =
+    match k.name with
+    | Root -> priority (tier state k) 0
+    | Name (_, n) ->
+        priority (tier state k)
+          (Ranges.count (vers n) (PS.range state.partial_solution k.name))
+
+  (* [name]'s place among the candidates may have changed. *)
+  let touch state = function
+    | Root -> ()
+    | Name (i, _) ->
+        let k = state.known.(i) in
+        if not k.stale then begin
+          k.stale <- true;
+          state.outdated <- k :: state.outdated
+        end
+
+  (* Bring the candidates up to date with the partial solution. *)
+  let rec refresh ~vers state =
+    match state.outdated with
+    | [] -> ()
+    | k :: outdated ->
+        state.outdated <- outdated;
+        k.stale <- false;
+        let now =
+          if PS.is_pending state.partial_solution k.name then priority_of ~vers state k
+          else -1
+        in
+        if now <> k.queued then begin
+          if now >= 0 then PQ.set state.candidates (number k.name) k.name now
+          else PQ.remove state.candidates (number k.name);
+          k.queued <- now
+        end;
+        refresh ~vers state
 
   (* A conflict that undid [affected]'s decision, recorded against it and
      against every other name in [incomp]. A candidate that reaches the
-     threshold takes its new tier at once. *)
-  let record_conflict ~vers state affected incomp =
+     threshold takes its new tier. *)
+  let record_conflict state affected incomp =
     let others =
       List.filter_map
-        (function _, Name m, _ when N.compare m affected <> 0 -> Some m | _ -> None)
+        (function
+          | _, (Name _ as m), _ when not (same_name m affected) -> Some m | _ -> None)
         incomp.terms
     in
-    match others with
-    | _ when not state.bump -> state
-    | [] -> state
-    | _ ->
-        let add what (tally, crossed) n =
-          let k = 1 + Option.value ~default:0 (NameMap.find_opt n tally) in
-          if k = conflict_threshold then debug_printf "%a %s %d conflicts\n" N.pp n what k;
-          (NameMap.add n k tally, if k = conflict_threshold then n :: crossed else crossed)
-        in
-        let culprit, crossed =
-          List.fold_left (add "has taken part in") (state.culprit, []) others
-        in
-        let affected, crossed =
-          add "has been undone by" (state.affected, crossed) affected
-        in
-        let state = { state with affected; culprit } in
-        let pending = PS.undecided_pos_names state.partial_solution in
-        List.fold_left
-          (fun s n ->
-            if PS.NameSet.mem n pending then
-              { s with candidates = PQ.update s.candidates n (count_for ~vers s n) }
-            else s)
-          state crossed
+    if state.bump && others <> [] then begin
+      let crossed what name k =
+        if k = conflict_threshold then begin
+          if !debug_enabled then debug_printf "%a %s %d conflicts\n" pp_name name what k;
+          touch state name
+        end
+      in
+      List.iter
+        (fun name ->
+          let k = state.known.(number name) in
+          k.culprit <- k.culprit + 1;
+          crossed "has taken part in" name k.culprit)
+        others;
+      let k = state.known.(number affected) in
+      k.affected <- k.affected + 1;
+      crossed "has been undone by" affected k.affected
+    end
 
   (* Push an assignment onto the partial solution at the current decision
-     level and refresh the candidates priority queue. *)
-  let add_assignment ~vers state assignment =
-    let partial_solution =
-      PS.add state.partial_solution state.decision_level assignment
-    in
-    let state = { state with partial_solution } in
-    let set_count n = PQ.update state.candidates n (count_for ~vers state n) in
-    let candidates =
-      match assignment with
-      | PS.Decision (n, _) -> PQ.remove state.candidates n
-      | PS.Derivation ((Pos, Name n, _), _) ->
-          if PS.is_decided state.partial_solution n then state.candidates else set_count n
-      | PS.Derivation ((Neg, Name n, _), _) ->
-          if PS.NameSet.mem n (PS.undecided_pos_names state.partial_solution) then
-            set_count n
-          else state.candidates
-      | _ -> state.candidates
-    in
-    { state with candidates }
+     level. *)
+  let add_assignment state assignment =
+    PS.add state.partial_solution state.decision_level assignment;
+    touch state (PS.assignment_name assignment)
 
-  (* Refresh the priority queue for the names whose constraints a backtrack
-     changed; all other names keep their counts. *)
-  let refresh_candidates ~vers state touched =
-    List.fold_left
-      (fun s n ->
-        let candidates =
-          if PS.NameSet.mem n (PS.undecided_pos_names s.partial_solution) then
-            PQ.update s.candidates n (count_for ~vers s n)
-          else PQ.remove s.candidates n
-        in
-        { s with candidates })
-      state touched
-
-  let rec conflict_resolution ~vers state original_incomp incomp :
-      (state * incompatibility * term, incompatibility) Result.t =
-    debug_printf "conflict resolution on: %a\n" pp_incompatibility incomp;
+  let rec conflict_resolution state original_incomp incomp :
+      (incompatibility * term, incompatibility) Result.t =
+    if !debug_enabled then
+      debug_printf "conflict resolution on: %a\n" pp_incompatibility incomp;
     match incomp.terms with
     | [] -> Error incomp
     | [ (Pos, Root, _) ] -> Error incomp
@@ -159,91 +225,84 @@ module Make (N : NameType) (V : VersionType) = struct
         match PS.find_satisfier state.partial_solution incomp with
         | None -> failwith "Incompatibility not satisfied"
         | Some ((satisfier, satisfier_decision_level), previous_satisfier_level) -> (
-            debug_printf "satisfiying assignment on level %d: %a\n"
-              satisfier_decision_level PS.pp_assignment satisfier;
+            if !debug_enabled then
+              debug_printf "satisfiying assignment on level %d: %a\n"
+                satisfier_decision_level PS.pp_assignment satisfier;
             let name = PS.assignment_name satisfier in
-            let term =
-              List.find (fun t -> compare_name (term_name t) name = 0) incomp.terms
-            in
-            let record state incomp =
-              match name with
-              | Name n -> record_conflict ~vers state n incomp
-              | Root -> state
+            let term = List.find (fun t -> same_name (term_name t) name) incomp.terms in
+            let record incomp =
+              match name with Name _ -> record_conflict state name incomp | Root -> ()
             in
             match (satisfier, satisfier_decision_level != previous_satisfier_level) with
             | PS.Decision _, _ | PS.RootDecision, _ | _, true ->
-                let state = record state incomp in
-                debug_printf "backtracking to level %d\n" previous_satisfier_level;
-                let partial_solution, touched =
+                record incomp;
+                if !debug_enabled then
+                  debug_printf "backtracking to level %d\n" previous_satisfier_level;
+                let touched =
                   PS.backtrack state.partial_solution previous_satisfier_level
                 in
-                debug_printf "solution: %a\n" PS.pp_assignments
-                  (PS.assignments partial_solution);
-                let state =
-                  {
-                    state with
-                    partial_solution;
-                    decision_level = previous_satisfier_level;
-                  }
-                in
-                let state = refresh_candidates ~vers state touched in
-                let state =
-                  if incomp != original_incomp then (
+                if !debug_enabled then
+                  debug_printf "solution: %a\n" PS.pp_assignments
+                    (PS.assignments state.partial_solution);
+                state.decision_level <- previous_satisfier_level;
+                List.iter (touch state) touched;
+                if incomp != original_incomp then begin
+                  if !debug_enabled then
                     debug_printf "new incompatibility %a\n" pp_incompatibility incomp;
-                    add_incomp state incomp)
-                  else state
-                in
-                Ok (state, incomp, term)
+                  add_incomp state incomp
+                end;
+                Ok (incomp, term)
             | PS.Derivation (satisfier_term, cause), _ ->
                 let base_terms =
                   incomp.terms @ cause.terms
-                  |> List.filter (fun t ->
-                      compare_name (term_name t) (term_name term) <> 0)
+                  |> List.filter (fun t -> not (same_name (term_name t) (term_name term)))
                 in
                 let partial_satisfier_term =
                   if term_satisfies satisfier_term term then []
                   else [ term_not_difference satisfier_term term ]
                 in
                 let prior_cause =
-                  {
-                    terms = normalise_terms (base_terms @ partial_satisfier_term);
-                    cause = Derived (incomp, cause);
-                  }
+                  incompatibility
+                    (normalise_terms (base_terms @ partial_satisfier_term))
+                    (Derived (incomp, cause))
                 in
-                debug_printf "prior cause %a\n" pp_incompatibility prior_cause;
-                conflict_resolution ~vers (record state prior_cause) original_incomp
-                  prior_cause))
+                if !debug_enabled then
+                  debug_printf "prior cause %a\n" pp_incompatibility prior_cause;
+                record prior_cause;
+                conflict_resolution state original_incomp prior_cause))
 
-  let rec unit_propagation ~vers state changed : (state, incompatibility) Result.t =
+  let rec unit_propagation state changed : (unit, incompatibility) Result.t =
     match changed with
-    | [] -> Ok state
+    | [] -> Ok ()
     | name :: changed ->
-        debug_printf "unit propagation on: %a\n" pp_name name;
-        let incomps = Incomp.find_for_name name state.incomps in
-        incompat_propagation ~vers state changed incomps
+        if !debug_enabled then debug_printf "unit propagation on: %a\n" pp_name name;
+        incompat_propagation state changed (Incomp.find_for_name name state.incomps)
 
-  and incompat_propagation ~vers state changed = function
-    | [] -> unit_propagation ~vers state changed
-    | incomp :: incomps -> (
+  and incompat_propagation state changed = function
+    | Incomp.End -> unit_propagation state changed
+    | Link { incomp; older = incomps; _ } -> (
         match PS.incompatibility_status state.partial_solution incomp with
         | All_satisfied -> (
-            match conflict_resolution ~vers state incomp incomp with
-            | Ok (state, incomp, term) ->
+            match conflict_resolution state incomp incomp with
+            | Ok (incomp, term) ->
                 let assignment = PS.Derivation (negate_term term, incomp) in
                 let _, name, _ = term in
-                debug_printf "new assignment on level %d: %a\n" state.decision_level
-                  PS.pp_assignment assignment;
-                let state = add_assignment ~vers state assignment in
-                unit_propagation ~vers state [ name ]
+                if !debug_enabled then
+                  debug_printf "new assignment on level %d: %a\n" state.decision_level
+                    PS.pp_assignment assignment;
+                add_assignment state assignment;
+                unit_propagation state [ name ]
             | Error incomp -> Error incomp)
         | Almost_satisfied term ->
             let assignment = PS.Derivation (negate_term term, incomp) in
-            debug_printf "new assignment on level %d: %a\n" state.decision_level
-              PS.pp_assignment assignment;
-            let state = add_assignment ~vers state assignment in
+            if !debug_enabled then
+              debug_printf "new assignment on level %d: %a\n" state.decision_level
+                PS.pp_assignment assignment;
+            add_assignment state assignment;
             let _, name, _ = term in
-            incompat_propagation ~vers state (name :: changed) incomps
-        | _ -> incompat_propagation ~vers state changed incomps)
+            incompat_propagation state (name :: changed) incomps
+        | Some_contradicted | Incomp_undetermined ->
+            incompat_propagation state changed incomps)
 
   (* a negative term over the empty range can never be violated: drop it *)
   let drop_tautologies =
@@ -255,178 +314,209 @@ module Make (N : NameType) (V : VersionType) = struct
      pubgrub-rs's merge_dependents does, and replaces it in the pool; [dense]
      then lets the union span, or run up to, versions nothing can be listed
      between. [None] when the incompatibility already names [version]. *)
-  let add_dependency ?dense ~vers state n version (dep_name, dep_range) =
-    let key = (n, dep_name) in
-    let held = Option.value ~default:[] (DepMap.find_opt key state.dep_incomps) in
+  let add_dependency ?dense ~vers state name n version (dep_name, dep_range) =
+    let dep_name = intern state dep_name in
+    let key = pair (number name) (number dep_name) in
+    let d =
+      match Pairs.find_opt state.dependencies key with
+      | Some d -> d
+      | None ->
+          let d = { held = [] } in
+          Pairs.add state.dependencies key d;
+          d
+    in
     let old, old_range =
       match
         List.find_map
-          (fun i ->
+          (fun ((i, _) as h) ->
             match i.cause with
-            | Dependency ((_, r), (_, dr)) when Ranges.equal dr dep_range -> Some (i, r)
+            | Dependency ((_, r), (_, dr)) when Ranges.equal dr dep_range -> Some (h, r)
             | _ -> None)
-          held
+          d.held
       with
-      | Some (i, r) -> (Some i, r)
+      | Some (h, r) -> (Some h, r)
       | None -> (None, Ranges.empty)
     in
-    if Ranges.contains version old_range then (state, None)
+    if Ranges.contains version old_range then None
     else
-      let block =
+      let range =
         match dense with
-        | None -> Ranges.singleton version
+        | None -> Ranges.add version old_range
         | Some dense ->
             let named v = V.compare v version = 0 || Ranges.contains v old_range in
-            Ranges.contiguous ~dense:(dense n) version (vers n) named
+            Ranges.union old_range
+              (Ranges.contiguous ~dense:(dense n) version (vers n) named)
       in
-      let range = Ranges.union old_range block in
       let incomp =
-        {
-          terms =
-            drop_tautologies [ (Pos, Name n, range); (Neg, Name dep_name, dep_range) ];
-          cause = Dependency ((n, range), (Name dep_name, dep_range));
-        }
+        incompatibility
+          (if
+             (* a negative term over the empty range can never be violated *)
+             Ranges.is_empty dep_range
+           then [ (Pos, name, range) ]
+           else [ (Pos, name, range); (Neg, dep_name, dep_range) ])
+          (Dependency ((n, range), (dep_name, dep_range)))
       in
-      let incomps, held =
+      let held =
         match old with
-        | None -> (state.incomps, held)
-        | Some o -> (Incomp.remove o state.incomps, List.filter (fun i -> i != o) held)
+        | None -> d.held
+        | Some ((_, handle) as o) ->
+            Incomp.remove handle;
+            List.filter (fun h -> h != o) d.held
       in
-      ( {
-          state with
-          incomps = Incomp.add incomp incomps;
-          dep_incomps = DepMap.add key (incomp :: held) state.dep_incomps;
-        },
-        Some incomp )
+      d.held <- (incomp, Incomp.add state.incomps incomp) :: held;
+      Some incomp
 
   let greatest vs = List.hd (List.sort (fun a b -> V.compare b a) vs)
 
+  (* The name decided, if any was left to decide. *)
   let make_decision ?dense ~vers ~deps ?next ?choose state =
-    let find_undecided_term () =
-      match PQ.min_elt state.candidates with
-      | None -> None
-      | Some (_, dflt) ->
-          let n =
-            match next with
-            | None -> dflt
-            | Some pick ->
-                (* which undecided name is decided first is a heuristic, so any
-                   name still in the queue is a sound answer; one outside it is
-                   not, and leaves the queue's own choice standing *)
-                let open_names =
-                  List.map (fun ((_, c), n) -> (n, c)) (PQ.to_list state.candidates)
-                in
-                let assigned n = PS.selection state.partial_solution n in
-                let n = pick ~assigned open_names in
-                let matches (m, _) = m == n || N.compare m n = 0 in
-                Option.fold ~none:dflt ~some:fst (List.find_opt matches open_names)
-          in
-          let _, sr = PS.name_range state.partial_solution n in
-          let real_vs = List.filter (fun v -> Ranges.contains v sr) (vers n) in
-          Some (n, real_vs)
+    refresh ~vers state;
+    let assigned n =
+      match NameMap.find_opt n state.numbers with
+      | Some k -> PS.selection state.partial_solution k.name
+      | None -> Unselected
     in
-    let* n, real_vs = find_undecided_term () in
-    let _, sr = PS.name_range state.partial_solution n in
-    debug_printf "deciding on %a: %a\n" N.pp n Ranges.pp sr;
-    let decision_level = state.decision_level + 1 in
-    match real_vs with
-    | [] ->
-        let incomp = { terms = [ (Pos, Name n, sr) ]; cause = NoVersions } in
-        debug_printf "no versions found, adding incompatiblity %a\n" pp_incompatibility
-          incomp;
-        let state = add_incomp state incomp in
-        Some (Name n, state)
-    | _ -> (
-        let version =
-          match choose with
-          | None -> greatest real_vs
-          | Some pick ->
-              (* a pick from outside [real_vs] would decide a version the
+    let unnumbered = function Name (_, n) -> n | Root -> assert false in
+    if PQ.is_empty state.candidates then None
+    else
+      let dflt = PQ.min_elt state.candidates in
+      let name =
+        match next with
+        | None -> dflt
+        | Some pick ->
+            (* which undecided name is decided first is a heuristic, so any
+             name still in the queue is a sound answer; one outside it is
+             not, and leaves the queue's own choice standing *)
+            let open_names =
+              List.map (fun (p, name) -> (name, count_of p)) (PQ.to_list state.candidates)
+            in
+            let n =
+              pick ~assigned (List.map (fun (m, c) -> (unnumbered m, c)) open_names)
+            in
+            let matches (m, _) =
+              let m = unnumbered m in
+              m == n || N.compare m n = 0
+            in
+            Option.fold ~none:dflt ~some:fst (List.find_opt matches open_names)
+      in
+      let n = unnumbered name in
+      let sr = PS.range state.partial_solution name in
+      let real_vs = Ranges.filter (vers n) sr in
+      if !debug_enabled then debug_printf "deciding on %a: %a\n" N.pp n Ranges.pp sr;
+      (match real_vs with
+      | [] ->
+          let incomp = incompatibility [ (Pos, name, sr) ] NoVersions in
+          if !debug_enabled then
+            debug_printf "no versions found, adding incompatiblity %a\n"
+              pp_incompatibility incomp;
+          add_incomp state incomp
+      | _ -> (
+          let version =
+            match choose with
+            | None -> greatest real_vs
+            | Some pick ->
+                (* a pick from outside [real_vs] would decide a version the
                  current constraints exclude, so it is discarded *)
-              let assigned n = PS.selection state.partial_solution n in
-              let v = pick ~assigned n real_vs in
-              let matches c = c == v || V.compare c v = 0 in
-              Option.value (List.find_opt matches real_vs) ~default:(greatest real_vs)
-        in
-        debug_printf "trying version %a\n" V.pp version;
-        let state, dep_incomps =
-          List.fold_left
-            (fun (state, added) dep ->
-              match add_dependency ?dense ~vers state n version dep with
-              | state, Some i -> (state, i :: added)
-              | state, None -> (state, added))
-            (state, []) (deps n version)
-        in
-        let dep_incomps = List.rev dep_incomps in
-        if List.length dep_incomps > 0 then
-          debug_printf "dependency incompatibilities\n\t%a\n" pp_incompatibilities
-            dep_incomps;
-        let trial_state =
-          add_assignment ~vers { state with decision_level } (PS.Decision (n, version))
-        in
-        let conflict =
-          List.find_opt
-            (fun i ->
-              match PS.incompatibility_status trial_state.partial_solution i with
-              | All_satisfied -> true
-              | _ -> false)
-            dep_incomps
-        in
-        match conflict with
-        | Some i ->
-            debug_printf "not adding decision due to conflict\n";
-            Some (Name n, record_conflict ~vers state n i)
-        | None ->
-            debug_printf "assignment on level %d: %a\n" decision_level PS.pp_assignment
-              (PS.Decision (n, version));
-            Some (Name n, trial_state))
+                let v = pick ~assigned n real_vs in
+                let matches c = c == v || V.compare c v = 0 in
+                Option.value (List.find_opt matches real_vs) ~default:(greatest real_vs)
+          in
+          if !debug_enabled then debug_printf "trying version %a\n" V.pp version;
+          let k = state.known.(number name) in
+          let dep_incomps =
+            (* asked again, a version's dependencies would add nothing *)
+            if Ranges.contains version k.asked then []
+            else begin
+              k.asked <- Ranges.add version k.asked;
+              List.filter_map
+                (add_dependency ?dense ~vers state name n version)
+                (deps n version)
+            end
+          in
+          if List.length dep_incomps > 0 then
+            if !debug_enabled then
+              debug_printf "dependency incompatibilities\n\t%a\n" pp_incompatibilities
+                dep_incomps;
+          let level = state.decision_level in
+          state.decision_level <- level + 1;
+          add_assignment state (PS.Decision (name, version));
+          let conflict =
+            List.find_opt
+              (fun i ->
+                match PS.incompatibility_status state.partial_solution i with
+                | All_satisfied -> true
+                | _ -> false)
+              dep_incomps
+          in
+          match conflict with
+          | Some i ->
+              if !debug_enabled then debug_printf "not adding decision due to conflict\n";
+              List.iter (touch state) (PS.backtrack state.partial_solution level);
+              state.decision_level <- level;
+              record_conflict state name i
+          | None ->
+              if !debug_enabled then
+                debug_printf "assignment on level %d: %a\n" state.decision_level
+                  PS.pp_assignment
+                  (PS.Decision (name, version))));
+      Some name
 
   let extract_resolution state =
     List.filter_map
-      (function PS.Decision pkg, _ -> Some pkg | _ -> None)
+      (function PS.Decision (Name (_, n), v), _ -> Some (n, v) | _ -> None)
       (PS.assignments state.partial_solution)
 
   let init_incomps query =
     List.map
       (fun ((dep_name, dep_range) as dep) ->
-        {
-          terms =
-            drop_tautologies [ (Pos, Root, Ranges.full); (Neg, dep_name, dep_range) ];
-          cause = RootDependency dep;
-        })
+        incompatibility
+          (drop_tautologies [ (Pos, Root, Ranges.full); (Neg, dep_name, dep_range) ])
+          (RootDependency dep))
       query
 
   type query = (N.t * Ranges.t) list
 
   let solve ?next ?choose ?dense ~vers ~deps (query : query) :
       ((N.t * V.t) list, incompatibility) Result.t =
-    let root_deps = List.map (fun (name, range) -> (Name name, range)) query in
-    let rec solve_loop state decided =
-      match unit_propagation ~vers state [ decided ] with
+    let state =
+      {
+        incomps = Incomp.create ();
+        dependencies = Pairs.create 64;
+        decision_level = 0;
+        partial_solution = PS.create ();
+        candidates = PQ.create ();
+        outdated = [];
+        bump = Option.is_none next;
+        numbers = NameMap.empty;
+        known = [||];
+        recent =
+          Array.make 1024
+            {
+              name = Root;
+              affected = 0;
+              culprit = 0;
+              queued = -1;
+              stale = false;
+              asked = Ranges.empty;
+            };
+        count = 0;
+      }
+    in
+    let rec solve_loop decided =
+      match unit_propagation state [ decided ] with
       | Error incomp -> Error incomp
-      | Ok state -> (
+      | Ok () -> (
           match make_decision ?dense ~vers ~deps ?next ?choose state with
           | None -> Ok (extract_resolution state)
-          | Some (decided, state) -> solve_loop state decided)
+          | Some decided -> solve_loop decided)
     in
-    let incomps = init_incomps root_deps in
+    let incomps =
+      init_incomps (List.map (fun (name, range) -> (intern state name, range)) query)
+    in
     debug_printf "initial incompatibilities\n\t%a\n" pp_incompatibilities incomps;
-    let partial_solution = PS.add PS.empty 0 PS.RootDecision in
-    let initial_state =
-      add_incomps
-        {
-          incomps = Incomp.empty;
-          dep_incomps = DepMap.empty;
-          decision_level = 0;
-          partial_solution;
-          candidates = PQ.empty;
-          bump = Option.is_none next;
-          affected = NameMap.empty;
-          culprit = NameMap.empty;
-        }
-        incomps
-    in
-    solve_loop initial_state Root
+    PS.add state.partial_solution 0 PS.RootDecision;
+    List.iter (add_incomp state) incomps;
+    solve_loop Root
 
   let explain_terms fmt = function
     | [ (Pos, n, vs); (Neg, m, us) ] | [ (Neg, m, us); (Pos, n, vs) ] ->

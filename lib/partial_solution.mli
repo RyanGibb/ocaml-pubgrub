@@ -1,41 +1,40 @@
-(** The partial solution: the assignments the solver has accumulated so far. *)
+(** The partial solution: the assignments the solver has accumulated so far. It changes in
+    place. *)
 
 module Make (N : Types.NameType) (V : Types.VersionType) : sig
   include module type of Types.Make (N) (V)
-  module NameSet : Set.S with type elt = N.t
 
   type assignment =
-    | Decision of package
+    | Decision of name * V.t
     | RootDecision
     | Derivation of term * incompatibility
 
   type t
 
-  val empty : t
+  val create : unit -> t
 
-  val add : t -> decision_level -> assignment -> t
+  val add : t -> decision_level -> assignment -> unit
   (** [add ps lvl a]: push [a] at decision level [lvl] onto [ps]. *)
 
-  val backtrack : t -> decision_level -> t * N.t list
+  val backtrack : t -> decision_level -> name list
   (** [backtrack ps level]: drop every assignment whose decision level exceeds [level].
-      Also returns the names whose constraints changed; all other names are unaffected. *)
+      Returns the names whose constraints changed, once for each assignment dropped; all
+      other names are unaffected. *)
 
   val assignments : t -> (assignment * decision_level) list
   (** The assignments, newest first. *)
 
-  val name_range : t -> N.t -> bool * Ranges.t
-  (** [name_range ps n]: [(has_pos, r)] where [r] is the intersection of all constraints
-      on [n] and [has_pos] is true iff some assignment forces [n] to be selected. *)
+  val range : t -> name -> Ranges.t
+  (** [range ps n]: the intersection of all constraints on [n]. *)
 
-  val selection : t -> N.t -> selection
-  val is_decided : t -> N.t -> bool
+  val selection : t -> name -> selection
+  val is_decided : t -> name -> bool
   val root_selected : t -> bool
 
-  val undecided_pos_names : t -> NameSet.t
-  (** Names that have a Pos derivation but no Decision yet. Candidates for the next
-      decision. *)
+  val is_pending : t -> name -> bool
+  (** Whether a name has a Pos derivation but no Decision yet, which makes it a candidate
+      for the next decision. *)
 
-  val term_status : t -> term -> term_status
   val incompatibility_status : t -> incompatibility -> incomp_status
 
   val find_satisfier :

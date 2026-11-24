@@ -1,18 +1,35 @@
-(** Pool of incompatibilities accumulated during version solving.*)
+(** Pool of incompatibilities accumulated during version solving. It only ever changes in
+    place: backtracking leaves it alone. *)
 
 module Make (N : Types.NameType) (V : Types.VersionType) : sig
   include module type of Types.Make (N) (V)
 
   type t
 
-  val empty : t
+  val create : unit -> t
 
-  val add : incompatibility -> t -> t
-  (** [add i t]: register [i] in the pool. *)
+  type handle
+  (** Where an incompatibility sits in the pool. *)
 
-  val find_for_name : name -> t -> incompatibility list
-  (** [find_for_name n t]: incompatibilities that mention [n]. *)
+  val add : t -> incompatibility -> handle
+  (** [add t i]: register [i] in the pool. *)
 
-  val remove : incompatibility -> t -> t
-  (** [remove i t]: drop [i] itself, compared physically, from the pool. *)
+  val remove : handle -> unit
+  (** [remove h]: drop the incompatibility whose [add] gave [h]. Once only. *)
+
+  (** Incompatibilities that mention one name, newest first. *)
+  type chain = private
+    | End
+    | Link of {
+        incomp : incompatibility;
+        mutable older : chain;
+        mutable newer : chain;
+        home : mentions;
+      }
+
+  and mentions
+
+  val find_for_name : name -> t -> chain
+  (** [find_for_name n t]: incompatibilities that mention [n]. A link [remove] dropped
+      still leads to the links that were older than it. *)
 end

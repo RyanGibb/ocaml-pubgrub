@@ -1,23 +1,24 @@
-(** Min priority queue keyed on a name with an ordered priority. Ties broken by the name's
-    own [compare]. All operations are O(log n). *)
+(** Min priority queue of names, each with an integer priority. Ties broken by the name's
+    own [compare]. It changes in place, and tells names apart by number. Inserting and
+    removing are O(log n). *)
 
-module Make (N : Types.NameType) (P : Set.OrderedType) : sig
+module Make (N : Types.NameType) : sig
   type t
 
-  val empty : t
+  val create : unit -> t
 
-  val insert : t -> N.t -> P.t -> t
-  (** [insert pq n p]: associate name [n] with priority [p]. *)
+  val set : t -> int -> N.t -> int -> unit
+  (** [set pq number n p]: put name [n], numbered [number], in the queue with priority
+      [p], or change its priority to [p] if it is there. *)
 
-  val remove : t -> N.t -> t
-  (** [remove pq n]: drop [n] from the queue if present. *)
+  val remove : t -> int -> unit
+  (** [remove pq number]: drop the name numbered [number] from the queue if present. *)
 
-  val update : t -> N.t -> P.t -> t
-  (** [update pq n p]: set [n]'s priority to [p], replacing any existing entry. *)
+  val is_empty : t -> bool
 
-  val min_elt : t -> (P.t * N.t) option
-  (** [min_elt pq]: the smallest [(priority, name)] pair, or [None] when empty. *)
+  val min_elt : t -> N.t
+  (** [min_elt pq]: the name with the smallest priority in a queue that is not empty. *)
 
-  val to_list : t -> (P.t * N.t) list
-  (** [to_list pq]: every [(priority, name)] pair in priority order. O(n). *)
+  val to_list : t -> (int * N.t) list
+  (** [to_list pq]: every [(priority, name)] pair in priority order. O(n log n). *)
 end

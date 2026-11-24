@@ -17,7 +17,10 @@ end
 module Make (N : NameType) (V : VersionType) : sig
   module Ranges : module type of Ranges.Make (V)
 
-  type name = Root | Name of N.t
+  (** A name carries its number: the solver numbers names from 1 as it meets them, one
+      number to all that compare equal, and the root is 0. *)
+  type name = Root | Name of int * N.t
+
   type package = N.t * V.t
   type polarity = Pos | Neg
   type term = polarity * name * Ranges.t
@@ -34,6 +37,8 @@ module Make (N : NameType) (V : VersionType) : sig
 
   and incompatibility = { terms : term list; cause : cause }
 
+  val incompatibility : term list -> cause -> incompatibility
+
   type decision_level = int
   type term_status = Satisfied | Contradicted | Undetermined
 
@@ -43,7 +48,8 @@ module Make (N : NameType) (V : VersionType) : sig
     | Almost_satisfied of term
     | Incomp_undetermined
 
-  val compare_name : name -> name -> int
+  val number : name -> int
+  val same_name : name -> name -> bool
   val pp_name : Format.formatter -> name -> unit
   val pp_package : Format.formatter -> package -> unit
   val pp_polarity : Format.formatter -> polarity -> unit

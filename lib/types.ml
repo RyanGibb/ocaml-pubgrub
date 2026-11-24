@@ -15,19 +15,17 @@ end
 module Make (N : NameType) (V : VersionType) = struct
   module Ranges = Ranges.Make (V)
 
-  type name = Root | Name of N.t
+  (* A name carries its number: the solver numbers names from 1 as it meets
+     them, one number to all that compare equal, and the root is 0. *)
+  type name = Root | Name of int * N.t
   type package = N.t * V.t
 
-  let compare_name a b =
-    match (a, b) with
-    | Root, Root -> 0
-    | Root, _ -> -1
-    | _, Root -> 1
-    | Name a, Name b -> N.compare a b
+  let number = function Root -> 0 | Name (i, _) -> i
+  let same_name a b = number a = number b
 
   let pp_name fmt = function
     | Root -> Format.pp_print_string fmt "Root"
-    | Name n -> N.pp fmt n
+    | Name (_, n) -> N.pp fmt n
 
   let pp_package fmt (n, v) = Format.fprintf fmt "%a %a" N.pp n V.pp v
 
@@ -44,6 +42,8 @@ module Make (N : NameType) (V : VersionType) = struct
     | Derived of incompatibility * incompatibility
 
   and incompatibility = { terms : term list; cause : cause }
+
+  let incompatibility terms cause = { terms; cause }
 
   type decision_level = int
   type term_status = Satisfied | Contradicted | Undetermined
@@ -91,7 +91,7 @@ module Make (N : NameType) (V : VersionType) = struct
   let term_name = function _, name, _ -> name
 
   let equal_term (p1, n1, r1) (p2, n2, r2) =
-    p1 = p2 && compare_name n1 n2 = 0 && Ranges.equal r1 r2
+    p1 = p2 && same_name n1 n2 && Ranges.equal r1 r2
 
   let equal_terms a b = List.length a = List.length b && List.for_all2 equal_term a b
 
@@ -119,23 +119,19 @@ module Make (N : NameType) (V : VersionType) = struct
     let tbl = Hashtbl.create (List.length terms) in
     List.iter
       (fun (pol, name, r) ->
-        let key =
-          List.find_opt
-            (fun k -> compare_name k name = 0)
-            (List.of_seq (Hashtbl.to_seq_keys tbl))
-        in
-        let key = match key with Some k -> k | None -> name in
-        let replace = Hashtbl.replace tbl key in
+        (* the number plays no part in the order the terms come out in *)
+        let key = match name with Root -> None | Name (_, n) -> Some n in
+        let replace pol r = Hashtbl.replace tbl key (pol, name, r) in
         match Hashtbl.find_opt tbl key with
-        | None -> replace (pol, r)
-        | Some (pol', r') -> (
+        | None -> replace pol r
+        | Some (pol', _, r') -> (
             match (pol, pol') with
-            | Pos, Pos -> replace (Pos, Ranges.intersection r r')
-            | Neg, Neg -> replace (Neg, Ranges.union r r')
-            | Pos, Neg -> replace (Pos, Ranges.difference r r')
-            | Neg, Pos -> replace (Pos, Ranges.difference r' r)))
+            | Pos, Pos -> replace Pos (Ranges.intersection r r')
+            | Neg, Neg -> replace Neg (Ranges.union r r')
+            | Pos, Neg -> replace Pos (Ranges.difference r r')
+            | Neg, Pos -> replace Pos (Ranges.difference r' r)))
       terms;
-    let result = Hashtbl.fold (fun name (pol, r) acc -> (pol, name, r) :: acc) tbl [] in
+    let result = Hashtbl.fold (fun _ term acc -> term :: acc) tbl [] in
     (* a negative term over the empty range is a tautology: drop it *)
     let result =
       List.filter (function Neg, _, r -> not (Ranges.is_empty r) | _ -> true) result

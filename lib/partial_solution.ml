@@ -1,10 +1,8 @@
 module Make (N : Types.NameType) (V : Types.VersionType) = struct
   include Types.Make (N) (V)
-  module NameMap = Map.Make (N)
-  module NameSet = Set.Make (N)
 
   type assignment =
-    | Decision of package
+    | Decision of name * V.t
     | RootDecision
     | Derivation of term * incompatibility
 
@@ -14,152 +12,139 @@ module Make (N : Types.NameType) (V : Types.VersionType) = struct
     index : int; (* global chronological sequence number *)
     level : decision_level;
     assignment : assignment;
-    state : bool * Ranges.t; (* (has_positive, range) after this assignment *)
+    (* after this assignment: whether the name is selected, and the versions
+       still open to it *)
+    has_pos : bool;
+    range : Ranges.t;
     decided : V.t option; (* the version the Decision up to this one chose *)
   }
+
+  (* The assignments touching one name, oldest first, in the first [length]
+     cells. *)
+  type history = { mutable entries : entry array; mutable length : int }
 
   (* Assignment levels are non-decreasing in chronological order (backtracking
      truncates to a prefix and resumes at the target level), so dropping
      assignments above a level always removes a newest-first prefix. *)
   type t = {
-    assignments : (assignment * decision_level) list; (* newest first *)
-    by_name : entry list NameMap.t; (* newest first *)
-    trail : (decision_level * N.t) list; (* newest first *)
-    root : (int * decision_level) option;
-    decided_names : NameSet.t;
-    undecided_pos_names : NameSet.t;
-    next_index : int;
+    mutable assignments : (assignment * decision_level) list; (* newest first *)
+    mutable by_name : history array; (* by the name's number *)
+    mutable root : (int * decision_level) option;
+    mutable next_index : int;
   }
 
-  let empty =
-    {
-      assignments = [];
-      by_name = NameMap.empty;
-      trail = [];
-      root = None;
-      decided_names = NameSet.empty;
-      undecided_pos_names = NameSet.empty;
-      next_index = 0;
-    }
+  let create () = { assignments = []; by_name = [||]; root = None; next_index = 0 }
 
-  let initial_state = (false, Ranges.full)
+  let assignment_name = function
+    | Decision (name, _) -> name
+    | RootDecision -> Root
+    | Derivation ((_, name, _), _) -> name
 
-  let apply_assignment (has_pos, sr) = function
-    | Decision (_, v) -> (true, Ranges.singleton v)
-    | Derivation ((Pos, _, r), _) -> (true, Ranges.intersection r sr)
-    | Derivation ((Neg, _, r), _) ->
-        (has_pos, Ranges.intersection (Ranges.complement r) sr)
-    | RootDecision -> (has_pos, sr)
+  (* What an assignment leaves of the versions [sr] open to its name, and
+     whether the name is then selected. *)
+  let narrow sr = function
+    | Decision (_, v) -> Ranges.singleton v
+    | Derivation ((Pos, _, r), _) -> Ranges.intersection r sr
+    | Derivation ((Neg, _, r), _) -> Ranges.difference sr r
+    | RootDecision -> sr
+
+  let selects has_pos = function
+    | Decision _ | Derivation ((Pos, _, _), _) -> true
+    | Derivation ((Neg, _, _), _) | RootDecision -> has_pos
+
+  let no_history = { entries = [||]; length = 0 }
+
+  let history ps name =
+    let i = number name in
+    if i < Array.length ps.by_name then ps.by_name.(i) else no_history
 
   let add ps lvl a =
     let index = ps.next_index in
-    let ps =
-      { ps with assignments = (a, lvl) :: ps.assignments; next_index = index + 1 }
-    in
+    ps.assignments <- (a, lvl) :: ps.assignments;
+    ps.next_index <- index + 1;
     match a with
-    | RootDecision -> { ps with root = Some (index, lvl) }
-    | Derivation ((_, Root, _), _) -> ps
-    | Decision (n, _) | Derivation ((_, Name n, _), _) ->
-        let entries = Option.value (NameMap.find_opt n ps.by_name) ~default:[] in
-        let prev_state, prev_decided =
-          match entries with e :: _ -> (e.state, e.decided) | [] -> (initial_state, None)
-        in
+    | RootDecision -> ps.root <- Some (index, lvl)
+    | Derivation ((_, Root, _), _) | Decision (Root, _) -> ()
+    | Decision (Name (i, _), _) | Derivation ((_, Name (i, _), _), _) ->
+        let held = Array.length ps.by_name in
+        if i >= held then
+          ps.by_name <-
+            Array.init
+              (max (i + 1) (2 * held))
+              (fun k ->
+                if k < held then ps.by_name.(k) else { entries = [||]; length = 0 });
+        let h = ps.by_name.(i) in
         let entry =
-          {
-            index;
-            level = lvl;
-            assignment = a;
-            state = apply_assignment prev_state a;
-            decided = (match a with Decision (_, v) -> Some v | _ -> prev_decided);
-          }
+          if h.length > 0 then
+            let e = h.entries.(h.length - 1) in
+            {
+              index;
+              level = lvl;
+              assignment = a;
+              has_pos = selects e.has_pos a;
+              range = narrow e.range a;
+              decided = (match a with Decision (_, v) -> Some v | _ -> e.decided);
+            }
+          else
+            {
+              index;
+              level = lvl;
+              assignment = a;
+              has_pos = selects false a;
+              range = narrow Ranges.full a;
+              decided = (match a with Decision (_, v) -> Some v | _ -> None);
+            }
         in
-        let decided_names =
-          match a with
-          | Decision _ -> NameSet.add n ps.decided_names
-          | _ -> ps.decided_names
-        in
-        let undecided_pos_names =
-          match a with
-          | Decision _ -> NameSet.remove n ps.undecided_pos_names
-          | Derivation ((Pos, _, _), _) ->
-              if NameSet.mem n ps.decided_names then ps.undecided_pos_names
-              else NameSet.add n ps.undecided_pos_names
-          | _ -> ps.undecided_pos_names
-        in
-        {
-          ps with
-          by_name = NameMap.add n (entry :: entries) ps.by_name;
-          trail = (lvl, n) :: ps.trail;
-          decided_names;
-          undecided_pos_names;
-        }
+        if h.length = Array.length h.entries then begin
+          let entries = Array.make (max 4 (2 * h.length)) entry in
+          Array.blit h.entries 0 entries 0 h.length;
+          h.entries <- entries
+        end;
+        h.entries.(h.length) <- entry;
+        h.length <- h.length + 1
 
   let backtrack ps level =
-    let rec drop_assignments = function
-      | (_, lvl) :: rest when lvl > level -> drop_assignments rest
-      | assignments -> assignments
+    (* each assignment is the newest entry of its name *)
+    let rec undo touched = function
+      | (a, lvl) :: rest when lvl > level -> (
+          match assignment_name a with
+          | Root -> undo touched rest
+          | Name _ as name ->
+              let h = ps.by_name.(number name) in
+              h.length <- h.length - 1;
+              undo (name :: touched) rest)
+      | assignments ->
+          ps.assignments <- assignments;
+          touched
     in
-    let rec split_trail touched = function
-      | (lvl, n) :: rest when lvl > level -> split_trail (NameSet.add n touched) rest
-      | trail -> (touched, trail)
-    in
-    let touched, trail = split_trail NameSet.empty ps.trail in
-    let by_name, decided_names, undecided_pos_names =
-      NameSet.fold
-        (fun n (by_name, decided, undecided) ->
-          let rec drop_entries = function
-            | e :: rest when e.level > level -> drop_entries rest
-            | entries -> entries
-          in
-          let entries =
-            drop_entries (Option.value (NameMap.find_opt n by_name) ~default:[])
-          in
-          match entries with
-          | [] ->
-              ( NameMap.remove n by_name,
-                NameSet.remove n decided,
-                NameSet.remove n undecided )
-          | e :: _ ->
-              let decided =
-                if Option.is_some e.decided then NameSet.add n decided
-                else NameSet.remove n decided
-              in
-              let undecided =
-                if fst e.state && Option.is_none e.decided then NameSet.add n undecided
-                else NameSet.remove n undecided
-              in
-              (NameMap.add n entries by_name, decided, undecided))
-        touched
-        (ps.by_name, ps.decided_names, ps.undecided_pos_names)
-    in
-    ( {
-        ps with
-        assignments = drop_assignments ps.assignments;
-        by_name;
-        trail;
-        decided_names;
-        undecided_pos_names;
-      },
-      NameSet.elements touched )
+    undo [] ps.assignments
 
   let assignments ps = ps.assignments
 
-  let name_range ps n =
-    match NameMap.find_opt n ps.by_name with
-    | Some (e :: _) -> e.state
-    | _ -> initial_state
+  let range ps name =
+    let h = history ps name in
+    if h.length > 0 then h.entries.(h.length - 1).range else Ranges.full
 
-  let selection ps n =
-    match NameMap.find_opt n ps.by_name with
-    | None | Some [] -> Unselected
-    | Some (e :: _) -> (
-        let has_pos, sr = e.state in
-        if not has_pos then Unselected
-        else match e.decided with Some v -> Decided v | None -> Entailed sr)
+  let selection ps name =
+    let h = history ps name in
+    if h.length = 0 then Unselected
+    else
+      let e = h.entries.(h.length - 1) in
+      if not e.has_pos then Unselected
+      else match e.decided with Some v -> Decided v | None -> Entailed e.range
 
-  let is_decided ps n = NameSet.mem n ps.decided_names
+  let is_decided ps name =
+    let h = history ps name in
+    h.length > 0 && Option.is_some h.entries.(h.length - 1).decided
+
+  let is_pending ps name =
+    let h = history ps name in
+    h.length > 0
+    &&
+    let e = h.entries.(h.length - 1) in
+    e.has_pos && Option.is_none e.decided
+
   let root_selected ps = ps.root <> None
-  let undecided_pos_names ps = ps.undecided_pos_names
 
   let term_status ps (pol, name, vs) =
     match name with
@@ -169,45 +154,53 @@ module Make (N : Types.NameType) (V : Types.VersionType) = struct
         | true, Neg -> Contradicted
         | false, Pos -> Undetermined
         | false, Neg -> Satisfied)
-    | Name n -> (
-        let has_positive, sr = name_range ps n in
-        match (has_positive, pol) with
-        (* Nothing forces an unselected name into [vs], but what has been
-           ruled out for it may keep it out. *)
-        | false, Pos -> if Ranges.is_disjoint sr vs then Contradicted else Undetermined
-        | false, Neg -> if Ranges.is_disjoint sr vs then Satisfied else Undetermined
-        | true, _ ->
-            if Ranges.subset_of sr vs then
-              match pol with Pos -> Satisfied | Neg -> Contradicted
-            else if Ranges.is_disjoint sr vs then
-              match pol with Pos -> Contradicted | Neg -> Satisfied
-            else Undetermined)
+    | Name _ -> (
+        let h = history ps name in
+        if h.length = 0 then
+          (* nothing is known of [name] *)
+          match pol with
+          | Pos -> if Ranges.is_empty vs then Contradicted else Undetermined
+          | Neg -> if Ranges.is_empty vs then Satisfied else Undetermined
+        else
+          let e = h.entries.(h.length - 1) in
+          let within = match pol with Pos -> Satisfied | Neg -> Contradicted
+          and without = match pol with Pos -> Contradicted | Neg -> Satisfied in
+          match e.decided with
+          | Some v -> if Ranges.contains v vs then within else without
+          | None -> (
+              match Ranges.relation e.range vs with
+              | Disjoint -> without
+              | Subset ->
+                  (* Nothing forces an unselected name into [vs], but what has
+                     been ruled out for it may keep it out. *)
+                  if e.has_pos then within
+                  else if Ranges.is_empty e.range then without
+                  else Undetermined
+              | Overlaps -> Undetermined))
+
+  let rec status ps s = function
+    | [] -> s
+    | t :: ts -> (
+        match (s, term_status ps t) with
+        | All_satisfied, Satisfied -> status ps All_satisfied ts
+        | All_satisfied, Undetermined -> status ps (Almost_satisfied t) ts
+        | Almost_satisfied _, Satisfied -> status ps s ts
+        | Almost_satisfied _, Undetermined -> status ps Incomp_undetermined ts
+        | Some_contradicted, _ -> Some_contradicted
+        | _, Contradicted -> Some_contradicted
+        | Incomp_undetermined, _ -> status ps Incomp_undetermined ts)
 
   let incompatibility_status ps incomp : incomp_status =
-    let rec aux s = function
-      | [] -> s
-      | t :: ts -> (
-          match (s, term_status ps t) with
-          | All_satisfied, Satisfied -> aux All_satisfied ts
-          | All_satisfied, Undetermined -> aux (Almost_satisfied t) ts
-          | Almost_satisfied t, Satisfied -> aux (Almost_satisfied t) ts
-          | Almost_satisfied _, Undetermined -> aux Incomp_undetermined ts
-          | Some_contradicted, _ -> Some_contradicted
-          | _, Contradicted -> Some_contradicted
-          | Incomp_undetermined, _ -> aux Incomp_undetermined ts)
-    in
-    aux All_satisfied incomp.terms
+    status ps All_satisfied incomp.terms
 
   (* Term satisfaction is monotone: constraint states only narrow as
      assignments accumulate, so once a term is satisfied it stays satisfied.
      An incompatibility thus becomes All_satisfied exactly when its last term
      does, letting us search per term instead of replaying all assignments. *)
-  let state_satisfies (pol, _, vs) (has_pos, sr) =
+  let satisfies (pol, _, vs) has_pos sr =
     match pol with
     | Pos -> has_pos && Ranges.subset_of sr vs
     | Neg -> Ranges.is_disjoint sr vs
-
-  let entries_for ps n = Option.value (NameMap.find_opt n ps.by_name) ~default:[]
 
   (* Earliest chronological point at which [term] becomes satisfied:
      (index, level, satisfying assignment), with index -1 when no assignment
@@ -220,14 +213,19 @@ module Make (N : Types.NameType) (V : Types.VersionType) = struct
         | Some _, Neg -> None
         | None, Pos -> None
         | None, Neg -> Some (-1, 0, RootDecision))
-    | Name n ->
-        if state_satisfies term initial_state then Some (-1, 0, RootDecision)
+    | Name _ ->
+        if satisfies term false Ranges.full then Some (-1, 0, RootDecision)
         else
-          List.find_map
-            (fun e ->
-              if state_satisfies term e.state then Some (e.index, e.level, e.assignment)
-              else None)
-            (List.rev (entries_for ps n))
+          let h = history ps name in
+          let rec first k =
+            if k >= h.length then None
+            else
+              let e = h.entries.(k) in
+              if satisfies term e.has_pos e.range then
+                Some (e.index, e.level, e.assignment)
+              else first (k + 1)
+          in
+          first 0
 
   let find_satisfier ps incomp =
     let rec satisfactions acc = function
@@ -267,19 +265,24 @@ module Make (N : Types.NameType) (V : Types.VersionType) = struct
           let own_prev =
             match sat_term with
             | _, Root, _ -> (-1, 0)
-            | _, Name n, _ ->
-                let satisfied_with s =
-                  state_satisfies sat_term (apply_assignment s sat_assignment)
+            | _, (Name _ as name), _ ->
+                let satisfied_with has_pos sr =
+                  satisfies sat_term
+                    (selects has_pos sat_assignment)
+                    (narrow sr sat_assignment)
                 in
-                if satisfied_with initial_state then (-1, 0)
+                if satisfied_with false Ranges.full then (-1, 0)
                 else
-                  let rec walk = function
-                    | [] -> (-1, 0)
-                    | e :: _ when e.index >= sat_index -> (-1, 0)
-                    | e :: rest ->
-                        if satisfied_with e.state then (e.index, e.level) else walk rest
+                  let h = history ps name in
+                  let rec walk k =
+                    if k >= h.length then (-1, 0)
+                    else
+                      let e = h.entries.(k) in
+                      if e.index >= sat_index then (-1, 0)
+                      else if satisfied_with e.has_pos e.range then (e.index, e.level)
+                      else walk (k + 1)
                   in
-                  walk (List.rev (entries_for ps n))
+                  walk 0
           in
           let prev_index, prev_level =
             if fst own_prev > fst others_prev then own_prev else others_prev
@@ -288,7 +291,7 @@ module Make (N : Types.NameType) (V : Types.VersionType) = struct
           Some ((sat_assignment, sat_level), previous_level)
 
   let pp_assignment fmt = function
-    | Decision package -> Format.fprintf fmt "Decision %a" pp_package package
+    | Decision (name, v) -> Format.fprintf fmt "Decision %a %a" pp_name name V.pp v
     | RootDecision -> Format.fprintf fmt "Decision root"
     | Derivation (term, cause) ->
         Format.fprintf fmt "Derivation %a due to incompatibility %a" pp_term term
@@ -300,9 +303,4 @@ module Make (N : Types.NameType) (V : Types.VersionType) = struct
         ~pp_sep:(fun fmt () -> Format.pp_print_string fmt ", ")
         (fun fmt (a, d) -> fprintf fmt "(%d: %a)" d pp_assignment a))
       fmt
-
-  let assignment_name = function
-    | Decision (n, _) -> Name n
-    | RootDecision -> Root
-    | Derivation ((_, name, _), _) -> name
 end
