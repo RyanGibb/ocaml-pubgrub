@@ -11,6 +11,10 @@ module Make (N : Types.NameType) = struct
 
   let create () = { size = 0; heap = [||]; names = [||]; priority = [||]; cell = [||] }
 
+  let clear pq =
+    pq.size <- 0;
+    Array.fill pq.cell 0 (Array.length pq.cell) (-1)
+
   let before pq a b =
     let p = pq.priority.(a) and q = pq.priority.(b) in
     p < q || (p = q && N.compare pq.names.(a) pq.names.(b) < 0)

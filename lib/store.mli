@@ -35,6 +35,9 @@ module Make (N : Types.NameType) (V : Types.VersionType) : sig
 
   val create : unit -> t
 
+  val clear : t -> unit
+  (** Forget everything, keeping the room made. *)
+
   val name : t -> int -> name -> unit
   (** [name s i n]: [n] is the name numbered [i]. Every name must be told before a term
       mentions it. *)

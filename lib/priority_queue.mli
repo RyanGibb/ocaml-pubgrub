@@ -7,6 +7,9 @@ module Make (N : Types.NameType) : sig
 
   val create : unit -> t
 
+  val clear : t -> unit
+  (** Empty the queue, keeping the room made. *)
+
   val set : t -> int -> N.t -> int -> unit
   (** [set pq number n p]: put name [n], numbered [number], in the queue with priority
       [p], or change its priority to [p] if it is there. *)

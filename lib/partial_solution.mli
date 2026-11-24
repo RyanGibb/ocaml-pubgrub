@@ -37,6 +37,9 @@ module Make (N : Types.NameType) (V : Types.VersionType) : sig
   val root_decision : int
   val create : unit -> t
 
+  val clear : t -> unit
+  (** Forget everything, keeping the room made. *)
+
   val room : t -> int -> unit
   (** [room ps n]: [n] is a name's number. Every name must be told before anything asks of
       it. *)

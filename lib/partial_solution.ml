@@ -52,6 +52,11 @@ module Make (N : Types.NameType) (V : Types.VersionType) = struct
       ps.last <- Ints.grown ps.last (2 * Array.length ps.last) (-1);
       room ps n
     end
+    else ps.last.(n) <- -1
+
+  let clear ps =
+    ps.length <- 0;
+    ps.root <- -1
 
   let push ps n level from =
     let k = ps.length in

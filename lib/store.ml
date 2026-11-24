@@ -54,7 +54,13 @@ module Make (N : Types.NameType) (V : Types.VersionType) = struct
       s.names <- grown s.names Root;
       s.newest <- Ints.grown s.newest (2 * Array.length s.newest) (-1)
     end;
-    s.names.(i) <- name
+    s.names.(i) <- name;
+    s.newest.(i) <- -1
+
+  let clear s =
+    s.count <- 0;
+    s.terms <- 0;
+    s.newest.(0) <- -1
 
   let start s i = s.first.(i)
   let stop s i = s.first.(i + 1)

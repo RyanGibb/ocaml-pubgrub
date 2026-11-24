@@ -63,6 +63,11 @@ module Make (N : NameType) (V : VersionType) = struct
     type t = { mutable keys : int array; mutable heads : int array; mutable used : int }
 
     let create () = { keys = Array.make 64 (-1); heads = Array.make 64 (-1); used = 0 }
+
+    let clear p =
+      Array.fill p.keys 0 (Array.length p.keys) (-1);
+      p.used <- 0
+
     let key i j = (i lsl 31) lor j
 
     (* where [key] is, or would go *)
@@ -96,6 +101,7 @@ module Make (N : NameType) (V : VersionType) = struct
       end
       else begin
         p.keys.(i) <- key;
+        p.heads.(i) <- -1;
         p.used <- p.used + 1;
         i
       end
@@ -140,7 +146,9 @@ module Make (N : NameType) (V : VersionType) = struct
   let intern state n =
     let cell = Hashtbl.hash n land (Array.length state.recent - 1) in
     match state.recent.(cell) with
-    | { name = Name (i, m); _ } when N.compare m n = 0 -> i
+    | { name = Name (i, m); _ } as k
+      when i <= state.count && state.known.(i) == k && N.compare m n = 0 ->
+        i
     | _ ->
         let k =
           match NameMap.find_opt n state.numbers with
@@ -551,35 +559,60 @@ module Make (N : NameType) (V : VersionType) = struct
 
   type query = (N.t * Ranges.t) list
 
+  (* What the last solve to end left, whose arrays the next takes over as
+     they are: a solve that starts with small ones spends much of a short
+     run growing them. *)
+  let spare : state option Atomic.t = Atomic.make None
+
+  (* A solve that needed more terms or assignments than this leaves nothing,
+     so that one great solve does not hold its arrays for good. *)
+  let spare_limit = 1 lsl 18
+
   let solve ?next ?choose ?dense ~vers ~deps (query : query) :
       ((N.t * V.t) list, incompatibility) Result.t =
     let state =
-      {
-        store = Store.create ();
-        dependencies = Pairs.create ();
-        decision_level = 0;
-        stamps = Array.make 64 0;
-        stamped = 0;
-        partial_solution = PS.create ();
-        candidates = PQ.create ();
-        outdated = Array.make 64 0;
-        outdated_count = 0;
-        bump = Option.is_none next;
-        numbers = NameMap.empty;
-        known = [||];
-        recent =
-          Array.make 1024
-            {
-              name = Root;
-              affected = 0;
-              culprit = 0;
-              queued = -1;
-              stale = false;
-              asked = Ranges.empty;
-            };
-        joined = [];
-        count = 0;
-      }
+      match Atomic.exchange spare None with
+      | Some state ->
+          Store.clear state.store;
+          Pairs.clear state.dependencies;
+          PS.clear state.partial_solution;
+          PQ.clear state.candidates;
+          {
+            state with
+            decision_level = 0;
+            outdated_count = 0;
+            bump = Option.is_none next;
+            numbers = NameMap.empty;
+            joined = [];
+            count = 0;
+          }
+      | None ->
+          {
+            store = Store.create ();
+            dependencies = Pairs.create ();
+            decision_level = 0;
+            stamps = Array.make 64 0;
+            stamped = 0;
+            partial_solution = PS.create ();
+            candidates = PQ.create ();
+            outdated = Array.make 64 0;
+            outdated_count = 0;
+            bump = Option.is_none next;
+            numbers = NameMap.empty;
+            known = [||];
+            recent =
+              Array.make 1024
+                {
+                  name = Root;
+                  affected = 0;
+                  culprit = 0;
+                  queued = -1;
+                  stale = false;
+                  asked = Ranges.empty;
+                };
+            joined = [];
+            count = 0;
+          }
     in
     let s = state.store and ps = state.partial_solution in
     let rec solve_loop decided =
@@ -608,7 +641,12 @@ module Make (N : NameType) (V : VersionType) = struct
       (List.map (export state) incomps);
     PS.add_root ps;
     List.iter (Store.link s) incomps;
-    solve_loop 0
+    let result = solve_loop 0 in
+    if
+      Array.length state.store.signed <= spare_limit
+      && Array.length state.partial_solution.name <= spare_limit
+    then Atomic.set spare (Some state);
+    result
 
   let explain_terms fmt = function
     | [ (Pos, n, vs); (Neg, m, us) ] | [ (Neg, m, us); (Pos, n, vs) ] ->
