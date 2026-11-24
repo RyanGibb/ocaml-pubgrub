@@ -35,16 +35,7 @@ module Make (N : NameType) (V : VersionType) : sig
     | RootDependency of (name * Ranges.t)
     | Derived of incompatibility * incompatibility
 
-  and incompatibility = {
-    terms : term list;
-    cause : cause;
-    mutable contradicted_at : int;
-        (** the decision level at which a term was last found contradicted, -1 before any
-            was *)
-    mutable contradicted_stamp : int;  (** that level's stamp at the time *)
-  }
-
-  val incompatibility : term list -> cause -> incompatibility
+  and incompatibility = { terms : term list; cause : cause }
 
   type decision_level = int
   type term_status = Satisfied | Contradicted | Undetermined
