@@ -31,6 +31,8 @@ module Make (N : Types.NameType) (V : Types.VersionType) : sig
     mutable contradicted_stamp : int array;  (** that level's stamp at the time *)
     mutable count : int;
     mutable terms : int;
+    own : (int, Ranges.t) Hashtbl.t;
+        (** by dependency incompatibility of a name on itself: what it is on *)
   }
 
   val create : unit -> t
@@ -56,7 +58,8 @@ module Make (N : Types.NameType) (V : Types.VersionType) : sig
   val depend : t -> int -> Ranges.t -> int -> Ranges.t -> int
   (** [depend s depender range dep dep_range]: a new incompatibility, not yet linked, for
       the dependency of [range] of the name numbered [depender] on [dep_range] of the name
-      numbered [dep]. *)
+      numbered [dep]. Where [dep] is [depender], its one term is [range] less
+      [dep_range]. *)
 
   val dep_range : t -> int -> Ranges.t
   (** What a dependency incompatibility's dependency is on. *)

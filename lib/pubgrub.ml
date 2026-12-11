@@ -418,7 +418,8 @@ module Make (N : NameType) (V : VersionType) = struct
      with the same dependency range as others joins their incompatibility, as
      pubgrub-rs's merge_dependents does, and replaces it in the pool; [dense]
      then lets the union span, or run up to, versions nothing can be listed
-     between. -1 when the incompatibility already names [version]. *)
+     between. -1 when the incompatibility already names [version], or when
+     [version] is of its own name and in the range it depends on. *)
   let add_dependency ?dense ~vers state name n version (dep_name, dep_range) =
     let s = state.store in
     let dep = intern state dep_name in
@@ -432,7 +433,10 @@ module Make (N : NameType) (V : VersionType) = struct
     done;
     let before = !before and old = !old in
     let old_range = if old >= 0 then s.ranges.(Store.start s old) else Ranges.empty in
-    if Ranges.contains version old_range then -1
+    if
+      Ranges.contains version old_range
+      || (dep = name && Ranges.contains version dep_range)
+    then -1
     else begin
       let range =
         match dense with

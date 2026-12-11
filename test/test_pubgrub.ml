@@ -614,6 +614,88 @@ let%expect_test "no versions - missing dependency version" =
     And because root -> foo 1.0.0, version solving failed.
     |}]
 
+(* A version that depends on another version of its own name is ruled out, as
+   its incompatibility holds one term for the name: [{foo 1.0.0}]. *)
+let%expect_test "self dependency - on another version" =
+  solve_ranges
+    [ ("foo", "1.0.0") ]
+    [ (("foo", "1.0.0"), ("foo", Solver.Ranges.of_list [ "2.0.0" ])) ]
+    [ ("foo", Solver.Ranges.full) ];
+  [%expect
+    {|
+    initial incompatibilities
+    (terms: {Root *, not foo *}, cause: dependency root -> foo *)
+    unit propagation on: Root
+    new assignment on level 0: Derivation foo * due to incompatibility (terms: {Root *, not foo *}, cause: dependency root -> foo *)
+    unit propagation on: foo
+    deciding on foo: *
+    trying version 1.0.0
+    dependency incompatibilities
+    (terms: {foo 1.0.0}, cause: dependency foo 1.0.0 -> foo 2.0.0)
+    not adding decision due to conflict
+    unit propagation on: foo
+    new assignment on level 0: Derivation not foo 1.0.0 due to incompatibility (terms: {foo 1.0.0}, cause: dependency foo 1.0.0 -> foo 2.0.0)
+    unit propagation on: foo
+    deciding on foo: (-∞, 1.0.0) ∪ (1.0.0, +∞)
+    no versions found, adding incompatiblity (terms: {foo (-∞, 1.0.0) ∪ (1.0.0, +∞)}, cause: no versions)
+    unit propagation on: foo
+    conflict resolution on: (terms: {foo (-∞, 1.0.0) ∪ (1.0.0, +∞)}, cause: no versions)
+    satisfiying assignment on level 0: Derivation not foo 1.0.0 due to incompatibility (terms: {foo 1.0.0}, cause: dependency foo 1.0.0 -> foo 2.0.0)
+    prior cause (terms: {foo *}, cause: ((terms: {foo (-∞, 1.0.0) ∪ (1.0.0, +∞)}, cause: no versions) and (terms: {foo 1.0.0}, cause: dependency foo 1.0.0 -> foo 2.0.0)))
+    conflict resolution on: (terms: {foo *}, cause: ((terms: {foo (-∞, 1.0.0) ∪ (1.0.0, +∞)}, cause: no versions) and (terms: {foo 1.0.0}, cause: dependency foo 1.0.0 -> foo 2.0.0)))
+    satisfiying assignment on level 0: Derivation foo * due to incompatibility (terms: {Root *, not foo *}, cause: dependency root -> foo *)
+    prior cause (terms: {Root *}, cause: ((terms: {foo *}, cause: ((terms: {foo (-∞, 1.0.0) ∪ (1.0.0, +∞)}, cause: no versions) and (terms: {foo 1.0.0}, cause: dependency foo 1.0.0 -> foo 2.0.0))) and (terms: {Root *, not foo *}, cause: dependency root -> foo *)))
+    conflict resolution on: (terms: {Root *}, cause: ((terms: {foo *}, cause: ((terms: {foo (-∞, 1.0.0) ∪ (1.0.0, +∞)}, cause: no versions) and (terms: {foo 1.0.0}, cause: dependency foo 1.0.0 -> foo 2.0.0))) and (terms: {Root *, not foo *}, cause: dependency root -> foo *)))
+    Because no versions of foo match (-∞, 1.0.0) ∪ (1.0.0, +∞) and foo 1.0.0 -> foo 2.0.0, foo * is forbidden.
+    And because root -> foo *, version solving failed.
+    |}]
+
+let%expect_test "self dependency - down to an older version" =
+  solve_ranges
+    [ ("foo", "1.0.0"); ("foo", "2.0.0") ]
+    [ (("foo", "2.0.0"), ("foo", Solver.Ranges.of_list [ "1.0.0" ])) ]
+    [ ("foo", Solver.Ranges.full) ];
+  [%expect
+    {|
+    initial incompatibilities
+    (terms: {Root *, not foo *}, cause: dependency root -> foo *)
+    unit propagation on: Root
+    new assignment on level 0: Derivation foo * due to incompatibility (terms: {Root *, not foo *}, cause: dependency root -> foo *)
+    unit propagation on: foo
+    deciding on foo: *
+    trying version 2.0.0
+    dependency incompatibilities
+    (terms: {foo 2.0.0}, cause: dependency foo 2.0.0 -> foo 1.0.0)
+    not adding decision due to conflict
+    unit propagation on: foo
+    new assignment on level 0: Derivation not foo 2.0.0 due to incompatibility (terms: {foo 2.0.0}, cause: dependency foo 2.0.0 -> foo 1.0.0)
+    unit propagation on: foo
+    deciding on foo: (-∞, 2.0.0) ∪ (2.0.0, +∞)
+    trying version 1.0.0
+    assignment on level 1: Decision foo 1.0.0
+    unit propagation on: foo
+    foo 1.0.0
+    |}]
+
+let%expect_test "self dependency - on a range that holds the version" =
+  solve_ranges
+    [ ("foo", "1.0.0") ]
+    [ (("foo", "1.0.0"), ("foo", Solver.Ranges.of_list [ "1.0.0"; "2.0.0" ])) ]
+    [ ("foo", Solver.Ranges.full) ];
+  [%expect
+    {|
+    initial incompatibilities
+    (terms: {Root *, not foo *}, cause: dependency root -> foo *)
+    unit propagation on: Root
+    new assignment on level 0: Derivation foo * due to incompatibility (terms: {Root *, not foo *}, cause: dependency root -> foo *)
+    unit propagation on: foo
+    deciding on foo: *
+    trying version 1.0.0
+    assignment on level 1: Decision foo 1.0.0
+    unit propagation on: foo
+    foo 1.0.0
+    |}]
+
 (* [opt] is only required by foo 2, and both its versions dead-end. Ruling out
    opt 2 derives "not opt [2, +∞)", which then satisfies "opt (-∞, 2)" only
    partially; generalising opt away loses the foo 1 solution. *)

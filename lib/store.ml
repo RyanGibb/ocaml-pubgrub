@@ -17,6 +17,7 @@ module Make (N : Types.NameType) (V : Types.VersionType) = struct
     mutable contradicted_stamp : int array;
     mutable count : int;
     mutable terms : int;
+    own : (int, Ranges.t) Hashtbl.t;
   }
 
   let no_versions = 0
@@ -42,6 +43,7 @@ module Make (N : Types.NameType) (V : Types.VersionType) = struct
       contradicted_stamp = Array.make 32 (-1);
       count = 0;
       terms = 0;
+      own = Hashtbl.create 1;
     }
 
   let grown a fill =
@@ -60,7 +62,8 @@ module Make (N : Types.NameType) (V : Types.VersionType) = struct
   let clear s =
     s.count <- 0;
     s.terms <- 0;
-    s.newest.(0) <- -1
+    s.newest.(0) <- -1;
+    Hashtbl.reset s.own
 
   let start s i = s.first.(i)
   let stop s i = s.first.(i + 1)
@@ -124,14 +127,23 @@ module Make (N : Types.NameType) (V : Types.VersionType) = struct
     | `Derived (a, b) -> close s derived a b
 
   let depend s depender range dep dep_range =
-    push s (signed_term false depender) range;
-    (* a negative term over the empty range can never be violated *)
-    if not (Ranges.is_empty dep_range) then push s (signed_term true dep) dep_range;
+    if dep = depender then begin
+      (* one term per name, or conflict resolution finds the satisfier its
+         own previous satisfier and backtracks to the level it is at *)
+      push s (signed_term false depender) (Ranges.difference range dep_range);
+      Hashtbl.replace s.own s.count dep_range
+    end
+    else begin
+      push s (signed_term false depender) range;
+      (* a negative term over the empty range can never be violated *)
+      if not (Ranges.is_empty dep_range) then push s (signed_term true dep) dep_range
+    end;
     close s dependency dep (-1)
 
   (* what a dependency is on, which is empty where no term says *)
   let dep_range s i =
-    if stop s i - start s i = 2 then s.ranges.(start s i + 1) else Ranges.empty
+    if stop s i - start s i = 2 then s.ranges.(start s i + 1)
+    else Option.value (Hashtbl.find_opt s.own i) ~default:Ranges.empty
 
   let link_term s t =
     let n = s.signed.(t) lsr 1 in
@@ -142,12 +154,9 @@ module Make (N : Types.NameType) (V : Types.VersionType) = struct
     s.newest.(n) <- t
 
   let link s i =
-    let a = start s i and z = stop s i in
-    if z - a = 2 && s.signed.(a) lsr 1 = s.signed.(a + 1) lsr 1 then link_term s a
-    else
-      for t = z - 1 downto a do
-        link_term s t
-      done
+    for t = stop s i - 1 downto start s i do
+      link_term s t
+    done
 
   let unlink s i =
     for t = start s i to stop s i - 1 do
